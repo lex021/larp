@@ -819,7 +819,12 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // The Pascal NVIDIA compiler faults when equivalent values are
+        // reused in this compute shader. Keep its original instructions.
+        if super::host_nvidia() && super::by_hash::current_hash() == 0x4e29_6b18_85c3_7b29 {
+            passes &= !super::bitcode::opt::REUSE;
+        }
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
