@@ -16,6 +16,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod pascal;
 mod pieces;
 mod run;
 mod shader;
@@ -131,6 +132,29 @@ enum Command {
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
     },
+    /// Compare stock and linked Pascal shader pairs from past game runs.
+    PascalAudit {
+        /// Directory with created-pipelines.bin, created-shaders.bin and drawn-pipelines.txt.
+        catalog: PathBuf,
+        /// Select recorded mesh shader hashes (prefixes accepted).
+        #[arg(long = "mesh")]
+        meshes: Vec<String>,
+        /// Maximum number of distinct pairs to translate.
+        #[arg(long, default_value_t = 6)]
+        limit: usize,
+        /// Create diagnostic compute and graphics pipelines on the host adapter.
+        #[arg(long)]
+        pipelines: bool,
+        /// Save the validated DXIL sets for offline comparison.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Find the selected shader hashes in a local shaders.rpf archive.
+        #[arg(long)]
+        archive: Option<PathBuf>,
+        /// Check the index-only compute and vertex-recomputation path.
+        #[arg(long)]
+        split: bool,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -214,6 +238,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
+    larp_gpu::load_pix_capture();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -248,6 +273,12 @@ fn main() -> Result<()> {
                 larp_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+        }
+        Command::PascalAudit { catalog, meshes, limit, pipelines, output, archive, split } => {
+            if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
+                larp_hle::translate_as_host(n);
+            }
+            pascal::audit(&catalog, &meshes, limit, pipelines, output.as_deref(), archive.as_deref(), split)
         }
         Command::Run {
             exe,

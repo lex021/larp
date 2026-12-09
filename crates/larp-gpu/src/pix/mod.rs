@@ -22,7 +22,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Once, OnceLock};
 
-use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+use windows_sys::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    LoadLibraryExW,
+};
 
 #[cfg(test)]
 pub(crate) use events::MAX_QUEUE_EVENT_DEPTH;
@@ -269,8 +272,16 @@ pub(crate) unsafe fn decode_gpu_marker_ptr(
     decode_gpu_marker(opcode, bytes)
 }
 
-/// The newest version folder of PIX's installation.
+/// The selected PIX folder, or the newest installed version.
 fn installed() -> Option<PathBuf> {
+    if let Some(folder) = std::env::var_os("LARP_PIX_DIR").filter(|p| !p.is_empty()) {
+        let folder = PathBuf::from(folder);
+        if folder.is_absolute() && folder.join("WinPixGpuCapturer.dll").is_file() {
+            return Some(folder);
+        }
+        tracing::warn!(path = %folder.display(), "LARP_PIX_DIR must name an absolute PIX folder containing WinPixGpuCapturer.dll");
+        return None;
+    }
     let root = PathBuf::from(std::env::var_os("ProgramFiles")?).join("Microsoft PIX");
     std::fs::read_dir(root)
         .ok()?
@@ -281,21 +292,29 @@ fn installed() -> Option<PathBuf> {
 }
 
 /// Loads the capture libraries if the switch is on; says which, or why not.
-pub(crate) fn load() {
+pub fn load() {
     if !larp_core::switch::on("LARP_PIX") {
         return;
     }
+    static LOAD: Once = Once::new();
+    LOAD.call_once(load_libraries);
+}
+
+fn load_libraries() {
     let Some(folder) = installed() else {
         tracing::warn!(
-            "PIX (LARP_PIX): no WinPixGpuCapturer.dll under %ProgramFiles%\\Microsoft PIX; not loaded"
+            "PIX (LARP_PIX): no WinPixGpuCapturer.dll found; set LARP_PIX_DIR or install PIX"
         );
         return;
     };
     for name in ["WinPixGpuCapturer.dll", "WinPixTimingCapturer.dll"] {
         let path = folder.join(name);
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SAFETY: a null-terminated path.
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        // SAFETY: an absolute, NUL-terminated path. Only this directory and the default safe dirs are searched.
+        let module = unsafe {
+            LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR)
+        };
         if module.is_null() {
             let error = std::io::Error::last_os_error();
             tracing::warn!(path = %path.display(), %error, "PIX (LARP_PIX): a capture library did not load");
@@ -304,7 +323,7 @@ pub(crate) fn load() {
                 CAPTURING.store(true, Ordering::Relaxed);
             }
             mark_attached();
-            tracing::debug!(path = %path.display(), "PIX (LARP_PIX): capture library loaded; PIX can attach to the process");
+            tracing::info!(path = %path.display(), "PIX (LARP_PIX): capture library loaded; PIX can attach to the process");
         }
     }
 }

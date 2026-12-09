@@ -31,6 +31,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "ray_query_compat.hlsli"
 
 static uint _15107;
 static bool _15120;
@@ -55,9 +56,9 @@ RWBuffer<float4> heap_rwbuf(uint i) { RWBuffer<float4> r = ResourceDescriptorHea
 RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 // The host top levels of the structure views the three sites trace
 // (afeea48bbb9913ad.compute.views): view C (table slot 1 +0xA0), P (+0x60), Q (+0x20).
-RaytracingAccelerationStructure scene_c : register(t248, space1);
-RaytracingAccelerationStructure scene_p : register(t249, space1);
-RaytracingAccelerationStructure scene_q : register(t250, space1);
+LARP_RAY_SCENE(scene_c, t248);
+LARP_RAY_SCENE(scene_p, t249);
+LARP_RAY_SCENE(scene_q, t250);
 
 // The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
 // console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
@@ -506,7 +507,7 @@ void comp_main()
                         float rq1_t = 0.0f;
                         if (!any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                         {
-                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> rq1;
+                            LARP_RAY_QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE) rq1;
                             RayDesc rq1_ray = { rq1_origin, 0.0f, rq1_direction, 20.0f };
                             rq1.TraceRayInline(scene_c, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE, 0x10u, rq1_ray);
                             while (rq1.Proceed())
@@ -668,7 +669,7 @@ void comp_main()
                             if ((_3962 < _4058) && !isnan(_3962) && !isnan(_4058) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                             {
                                 uint rq2_count = 0u;
-                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
+                                LARP_RAY_QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq2;
                                 RayDesc rq2_ray = { rq2_origin, _3962, rq2_direction, _4058 };
                                 rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
                                 while (rq2.Proceed())
@@ -732,7 +733,7 @@ void comp_main()
                                         uint _6810 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
                                         // (the alpha texture: a bindless descriptor the console loads by scalar; lanes here may
                                         // sit in different candidates)
-                                        Texture2D<float4> rq2_alpha = ResourceDescriptorHeap[NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_6786).Load<uint>(shifted(_6786, (min((_6778 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))];
+                                        Texture2D<float4> rq2_alpha = ResourceDescriptorHeap[NonUniformResourceIndex(min(title_view_slot(((asuint(asfloat(heap_srv_raw(_6786).Load<uint>(shifted(_6786, (min((_6778 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), view_shifts), NULL_SLOT))];
                                         float4 _6873 = rq2_alpha.SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min(_6804, 2147483584u) >> 2u) * 4 + 0))), _6735, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 4u), 2147483584u) >> 2u) * 4 + 0))), _6777, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 8u), 2147483584u) >> 2u) * 4 + 0))), _6803, asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 16u), 2147483584u) >> 2u) * 4 + 0))), _6735, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 20u), 2147483584u) >> 2u) * 4 + 0))), _6777, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 24u), 2147483584u) >> 2u) * 4 + 0))), _6803, asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
                                         uint _6876 = asuint(_6873.x);
                                         uint _6880 = _6876 & 2147483647u;
@@ -904,7 +905,7 @@ void comp_main()
                                     if ((_4045 < _7492) && !isnan(_4045) && !isnan(_7492) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                     {
                                         uint rq3_count = 0u;
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq3;
+                                        LARP_RAY_QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq3;
                                         RayDesc rq3_ray = { rq3_origin, _4045, rq3_direction, _7492 };
                                         rq3.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq3_ray);
                                         while (rq3.Proceed())
@@ -967,7 +968,7 @@ void comp_main()
                                                 uint _10280 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
                                                 // (the alpha texture: a bindless descriptor the console loads by scalar; lanes here may
                                                 // sit in different candidates)
-                                                Texture2D<float4> rq3_alpha = ResourceDescriptorHeap[NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_10256).Load<uint>(shifted(_10256, (min((_10248 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))];
+                                                Texture2D<float4> rq3_alpha = ResourceDescriptorHeap[NonUniformResourceIndex(min(title_view_slot(((asuint(asfloat(heap_srv_raw(_10256).Load<uint>(shifted(_10256, (min((_10248 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), view_shifts), NULL_SLOT))];
                                                 float4 _10342 = rq3_alpha.SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min(_10274, 2147483584u) >> 2u) * 4 + 0))), _10207, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 4u), 2147483584u) >> 2u) * 4 + 0))), _10247, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 8u), 2147483584u) >> 2u) * 4 + 0))), _10273, asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 16u), 2147483584u) >> 2u) * 4 + 0))), _10207, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 20u), 2147483584u) >> 2u) * 4 + 0))), _10247, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 24u), 2147483584u) >> 2u) * 4 + 0))), _10273, asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
                                                 uint _10345 = asuint(_10342.x);
                                                 uint _10348 = _10345 & 2147483647u;

@@ -314,7 +314,20 @@ impl Host {
         vs: &[u8],
         ps: &[u8],
     ) -> Result<ID3D12PipelineState, String> {
-        let inputs = sig(vs, FourCC::ISG1)?;
+        self.pipeline_with_geometry(root, vs, ps, None)
+    }
+
+    /// The diagnostic graphics pipeline, optionally with a generated
+    /// geometry stage such as Pascal's barycentric adapter.
+    pub fn pipeline_with_geometry(
+        &self,
+        root: &ID3D12RootSignature,
+        vs: &[u8],
+        ps: &[u8],
+        gs: Option<&[u8]>,
+    ) -> Result<ID3D12PipelineState, String> {
+        let mut inputs = sig(vs, FourCC::ISG1)?;
+        inputs.sort_by_key(|e| (e.row.unwrap_or(u32::MAX), e.col));
         let names: Vec<CString> = inputs
             .iter()
             .map(|e| CString::new(e.name.clone()).unwrap())
@@ -345,6 +358,10 @@ impl Host {
                 pShaderBytecode: ps.as_ptr().cast(),
                 BytecodeLength: ps.len(),
             },
+            GS: gs.map_or_else(D3D12_SHADER_BYTECODE::default, |code| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            }),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC {
                 FillMode: D3D12_FILL_MODE_SOLID,
@@ -384,7 +401,7 @@ impl Host {
         let _zone = larp_tracy::zone!("pipeline: create (graphics)");
         // SAFETY: the description points at live data.
         let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
-        pso.map_err(err)
+        pso.map_err(|e| self.explained(e))
     }
 
     /// A mesh pipeline from a mesh and a pixel shader (user data of the mesh

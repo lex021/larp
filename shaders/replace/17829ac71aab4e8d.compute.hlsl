@@ -30,6 +30,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "ray_query_compat.hlsli"
 
 static uint _11989;
 static bool _12032;
@@ -54,8 +55,8 @@ RWBuffer<float4> heap_rwbuf(uint i) { RWBuffer<float4> r = ResourceDescriptorHea
 RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 // The host top levels of structure views 0 and 1 (17829ac71aab4e8d.compute.views: table slot 1
 // +0x60, site 1; table slot 1 +0x20, site 2).
-RaytracingAccelerationStructure scene0 : register(t248, space1);
-RaytracingAccelerationStructure scene1 : register(t249, space1);
+LARP_RAY_SCENE(scene0, t248);
+LARP_RAY_SCENE(scene1, t249);
 
 // The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
 // console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
@@ -473,7 +474,7 @@ void comp_main()
                         if (_1159 && (0.0f <= _1082) && (_1082 < _1167) && !any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                         {
                             uint rq1_count = 0u;
-                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq1;
+                            LARP_RAY_QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq1;
                             RayDesc rq1_ray = { rq1_origin, _1082, rq1_direction, _1167 };
                             rq1.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq1_ray);
                             while (rq1.Proceed())
@@ -533,7 +534,7 @@ void comp_main()
                                     float _3948 = mad(_990, _3666, _1150);
                                     uint _3949 = ((asuint(asfloat(heap_srv_raw(_3931).Load<uint>(shifted(_3931, (min((_3923 + 60u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) + (1023u & _3915)) << 5u;
                                     uint _3955 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
-                                    float4 _4018 = heap_tex2d(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_3931).Load<uint>(shifted(_3931, (min((_3923 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min(_3949, 2147483584u) >> 2u) * 4 + 0))), _3880, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 4u), 2147483584u) >> 2u) * 4 + 0))), _3922, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 8u), 2147483584u) >> 2u) * 4 + 0))), _3948, asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 16u), 2147483584u) >> 2u) * 4 + 0))), _3880, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 20u), 2147483584u) >> 2u) * 4 + 0))), _3922, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 24u), 2147483584u) >> 2u) * 4 + 0))), _3948, asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
+                                    float4 _4018 = heap_tex2d(NonUniformResourceIndex(min(title_view_slot(((asuint(asfloat(heap_srv_raw(_3931).Load<uint>(shifted(_3931, (min((_3923 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), view_shifts), NULL_SLOT))).SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min(_3949, 2147483584u) >> 2u) * 4 + 0))), _3880, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 4u), 2147483584u) >> 2u) * 4 + 0))), _3922, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 8u), 2147483584u) >> 2u) * 4 + 0))), _3948, asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 16u), 2147483584u) >> 2u) * 4 + 0))), _3880, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 20u), 2147483584u) >> 2u) * 4 + 0))), _3922, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 24u), 2147483584u) >> 2u) * 4 + 0))), _3948, asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
                                     uint _4021 = asuint(_4018.x);
                                     uint _4025 = _4021 & 2147483647u;
                                     uint _4026 = _4025 - 939524096u;
@@ -686,7 +687,7 @@ void comp_main()
                                 if ((0.0f <= _1153) && (_1153 < _4636) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                                 {
                                     uint rq2_count = 0u;
-                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
+                                    LARP_RAY_QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq2;
                                     RayDesc rq2_ray = { rq2_origin, _1153, rq2_direction, _4636 };
                                     rq2.TraceRayInline(scene1, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
                                     while (rq2.Proceed())
@@ -738,7 +739,7 @@ void comp_main()
                                             float _7423 = mad(_990, _7147, _1150);
                                             uint _7424 = ((asuint(asfloat(heap_srv_raw(_7406).Load<uint>(shifted(_7406, (min((_7398 + 60u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) + (1023u & _7392)) << 5u;
                                             uint _7430 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
-                                            float4 _7492 = heap_tex2d(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_7406).Load<uint>(shifted(_7406, (min((_7398 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min(_7424, 2147483584u) >> 2u) * 4 + 0))), _7357, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 4u), 2147483584u) >> 2u) * 4 + 0))), _7397, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 8u), 2147483584u) >> 2u) * 4 + 0))), _7423, asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 16u), 2147483584u) >> 2u) * 4 + 0))), _7357, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 20u), 2147483584u) >> 2u) * 4 + 0))), _7397, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 24u), 2147483584u) >> 2u) * 4 + 0))), _7423, asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
+                                            float4 _7492 = heap_tex2d(NonUniformResourceIndex(min(title_view_slot(((asuint(asfloat(heap_srv_raw(_7406).Load<uint>(shifted(_7406, (min((_7398 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), view_shifts), NULL_SLOT))).SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min(_7424, 2147483584u) >> 2u) * 4 + 0))), _7357, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 4u), 2147483584u) >> 2u) * 4 + 0))), _7397, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 8u), 2147483584u) >> 2u) * 4 + 0))), _7423, asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 16u), 2147483584u) >> 2u) * 4 + 0))), _7357, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 20u), 2147483584u) >> 2u) * 4 + 0))), _7397, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 24u), 2147483584u) >> 2u) * 4 + 0))), _7423, asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
                                             uint _7495 = asuint(_7492.x);
                                             uint _7498 = _7495 & 2147483647u;
                                             uint _7499 = _7498 - 939524096u;

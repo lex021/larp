@@ -164,6 +164,8 @@ struct File {
     interface: Option<Interface>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
+    /// Shadow output pass with ray traversal disabled on non-DXR hardware.
+    no_rt: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
 }
@@ -273,7 +275,20 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).and_then(pick_heap_variant)
+    entry(hash, stage).and_then(pick_heap_variant).map(prefer_no_rt)
+}
+
+fn prefer_no_rt(file: &File) -> &File {
+    if !crate::rt::supports_ray_queries() && let Some(alternate) = file.no_rt.as_deref() {
+        return alternate;
+    }
+    file
+}
+
+/// Whether selection for this program uses a separately compiled non-DXR variant.
+pub(crate) fn selects_no_rt(hash: &str, stage: &str) -> bool {
+    !crate::rt::supports_ray_queries()
+        && file(hash, stage).is_some_and(|f| f.path.parent().and_then(Path::file_name).is_some_and(|p| p == "no-rt"))
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -529,6 +544,19 @@ fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Opt
     }
 }
 
+fn load_no_rt_variant(base: &File, refused: &mut u64) -> Option<File> {
+    let path = base.path.parent()?.join("no-rt").join(base.path.file_name()?);
+    let mut variant = load_variant(&path, base, "non-DXR", refused)?;
+    if variant.bindings.iter().any(|b| b.structure) {
+        *refused += 1;
+        tracing::warn!(file = %path.display(), "non-DXR replacement declares a ray-tracing structure");
+        return None;
+    }
+    variant.views.clear();
+    variant.heap = false;
+    Some(variant)
+}
+
 fn compact(
     files: HashMap<(String, &'static str), File>,
 ) -> HashMap<(ReplacementHash, &'static str), File> {
@@ -552,6 +580,10 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .expect("loaded from the folder")
             .to_owned();
         file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
+        file.no_rt = load_no_rt_variant(file, refused).map(Box::new);
+        if let Some(wide) = &mut file.wide {
+            wide.no_rt = load_no_rt_variant(wide, refused).map(Box::new);
+        }
         if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
             od.wide = load_variant(
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
@@ -774,6 +806,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         heap: false,
         interface: None,
         wide: None,
+        no_rt: None,
         od: None,
     };
     Ok(((hash, stage), file))
@@ -991,7 +1024,7 @@ fn initialized_nvidia_shadow_info<T>(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    let o3_variant = pick_heap_variant(base);
+    let o3_variant = pick_heap_variant(base).map(prefer_no_rt);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
@@ -1042,7 +1075,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
-    let with = match with_views(host, &file.views) {
+    if (file.heap || !file.views.is_empty() || file.bindings.iter().any(|b| b.structure))
+        && !crate::rt::supports_ray_queries()
+    {
+        return None;
+    }
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1055,6 +1093,15 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    // A replacement may need the heap remap even when the translation did
+    // not use the shift table. The draw path binds the same root SRV for both.
+    let shifts = u32::from(SLOT_SHIFTS);
+    if file.bindings.iter().any(|b| {
+        b.kind == 4 && b.space == ROOT_CBV_SPACE && !b.structure && b.lower == shifts && b.upper == shifts
+    }) && !with.root_srvs.contains(&SLOT_SHIFTS)
+    {
+        with.root_srvs.push(SLOT_SHIFTS);
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -1070,6 +1117,21 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             interface(&with)
         );
         return None;
+    }
+    if selects_no_rt(hash, stage) {
+        let binds = |kind, slot| {
+            let register = u32::from(slot);
+            file.bindings.iter().any(|b| {
+                b.kind == kind && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&register)
+            })
+        };
+        with.root_srvs.retain(|&s| {
+            !(s == larp_shader::emit::SLOT_MEMORY || is_rtas_slot(s)) || binds(4, s)
+        });
+        with.root_uavs.retain(|&s| {
+            !(s == larp_shader::emit::SLOT_FAULTS || s == SLOT_RT_COUNTS || crate::rt::is_positions_slot(s))
+                || binds(7, s)
+        });
     }
     *host = with;
     host.dxil = file.bytes.clone();

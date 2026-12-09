@@ -181,7 +181,7 @@ uint raw_u(Raw r, uint off)
 }
 float raw_f(Raw r, uint off) { return asfloat(raw_u(r, off)); }
 
-uint heap_index(uint w) { return min((w << 5u) >> 5u, TITLE_LIMIT); }   // s_load_dwordx8 s[6:7] + (w << 5)
+uint heap_index(uint w) { return title_view_slot((w << 5u) >> 5u, view_shifts); }   // s_load_dwordx8 s[6:7] + (w << 5)
 
 // ---- the console's arithmetic ----
 float lmul(float a, float b) { P float r = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : r; }   // v_mul_legacy_f32

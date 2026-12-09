@@ -2180,7 +2180,7 @@ impl Drop for HostTexture {
 
 /// The mips, array slices (one for a volume) and planes of host texture
 /// `texture`, of description `desc`.
-fn shape_of(
+pub(crate) fn shape_of(
     texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
 ) -> [u32; 3] {

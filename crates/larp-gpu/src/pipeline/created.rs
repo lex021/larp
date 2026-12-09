@@ -1087,6 +1087,37 @@ fn parse(bytes: &[u8]) -> (Vec<Listed<'_>>, u64) {
     (records, whole)
 }
 
+/// Visits the mesh/pixel shader pairs seen at draws using the same recipe
+/// and container formats as the live pipeline cache.
+pub fn visit_drawn_mesh_pairs(
+    dir: &Path,
+    mut visit: impl FnMut(&str, (&str, &[u8]), (&str, &[u8])),
+) -> io::Result<()> {
+    let recipes = std::fs::read(dir.join(FILE))?;
+    let containers = std::fs::read(dir.join(SHADERS_FILE))?;
+    let drawn = std::fs::read_to_string(dir.join(DRAWN_FILE))?;
+    if !recipes.starts_with(TAG) || !containers.starts_with(SHADERS_TAG) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Larp pipeline catalog header"));
+    }
+    let drawn: HashSet<_> = drawn.lines().map(str::trim).collect();
+    let mut shaders = HashMap::new();
+    visit_shaders(&containers, |hash, bytes| {
+        shaders.insert(u64::from_be_bytes(hash.as_bytes()[..8].try_into().unwrap()), bytes);
+    });
+    let mut pairs = HashSet::new();
+    let mut states = GraphicsStates::default();
+    visit_listed(&recipes, |recipe| {
+        let stage = |wanted| recipe.shaders().iter().find(|(stage, _)| *stage == wanted).map(|&(_, hash)| hash);
+        let (Some(mesh), Some(pixel)) = (stage("mesh"), stage("pixel")) else { return };
+        let (Some(&ms), Some(&ps)) = (shaders.get(&mesh), shaders.get(&pixel)) else { return };
+        let key = recipe.key_cached(&mut states);
+        if drawn.contains(key.as_str()) && pairs.insert((mesh, pixel)) {
+            visit(&key, (&format!("{mesh:016x}"), ms), (&format!("{pixel:016x}"), ps));
+        }
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "created/tests.rs"]
 mod registration_tests;

@@ -97,8 +97,10 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    let ray_queries = crate::rt::supports_ray_queries();
+    let translate = move |c: &[u8]| larp_shader::emit::translate_with_ray_queries(c, ray_queries).map_err(|e| e.to_string());
+    let id = if ray_queries { "shader.dxil" } else { "shader-console-walks.dxil" };
+    translation(container, id, translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -107,6 +109,16 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+pub(crate) fn triangle_pixel(container: &[u8], quad: bool) -> Result<HostShader, String> {
+    use larp_shader::emit;
+    let id = if quad { "triangle-quad-pixel.dxil" } else { "triangle-pixel.dxil" };
+    translation(container, id, move |bytes| {
+        emit::triangle::with_triangle_inputs(|| {
+            if quad { emit::translate_quad_masked(bytes) } else { emit::translate(bytes) }
+        }).map_err(|e| e.to_string())
+    })
 }
 
 fn translation(

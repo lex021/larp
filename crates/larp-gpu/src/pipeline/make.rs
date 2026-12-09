@@ -81,6 +81,14 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
+    pub(super) fn unavailable(&self) -> &'static str {
+        match self.made.get() {
+            None => "host pipeline is still compiling",
+            Some(None) => "host pipeline creation failed or was disabled",
+            Some(Some(_)) => "host pipeline became ready after the bind attempt",
+        }
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let described = graphics.as_deref().map(GraphicsState::describe);
         Self::new_described(shaders, graphics, described.as_deref().unwrap_or(""))
@@ -473,7 +481,7 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
-fn drawn_before(key: &str) -> bool {
+fn drawn_catalog() -> &'static std::collections::HashSet<String> {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
@@ -485,7 +493,31 @@ fn drawn_before(key: &str) -> bool {
             );
             drawn
         })
-        .contains(key)
+}
+
+fn drawn_before(key: &str) -> bool {
+    drawn_catalog().contains(key)
+}
+
+fn use_drawn_hold(request: Option<&str>, drawn: usize, preload: bool) -> bool {
+    !preload && request.is_some_and(|s| s.trim().eq_ignore_ascii_case("drawn")) && drawn >= 200
+}
+
+/// Prioritize the recorded graphics working set during startup. Pipelines
+/// outside it enter the existing requested queue when first used by the title.
+fn hold_drawn() -> bool {
+    static DRAWN_HOLD: OnceLock<bool> = OnceLock::new();
+    *DRAWN_HOLD.get_or_init(|| {
+        let value = std::env::var("LARP_PIPELINE_HOLD").ok();
+        if !value.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("drawn")) {
+            return false;
+        }
+        let preload = std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0");
+        let drawn = drawn_catalog().len();
+        let enabled = use_drawn_hold(value.as_deref(), drawn, preload);
+        tracing::info!(enabled, drawn, preload, "pipelines: startup with previously drawn graphics pipelines");
+        enabled
+    })
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -1341,7 +1373,10 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    let queue_base = !hold_drawn() || p.computes() || drawn_before(p.key()) || p.world.load(Ordering::Relaxed);
+    if queue_base {
+        queue(&p);
+    }
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
@@ -1352,7 +1387,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // made on the draw thread with `LARP_QUAD_VARIANT_WAIT=1`. `shared` and
     // the queue hand back the one already queued or made, so a variant is
     // never queued twice.
-    if quad_prewarm()
+    if queue_base && quad_prewarm()
         && !PHASES_DONE.load(Ordering::Relaxed)
         && let Some(g) = p.graphics.as_deref()
         && g.takes_quad_mask()
@@ -1459,17 +1494,22 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// pipeline that can take the mask.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+    let working_set = hold_drawn();
+    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        let [mut queued, mut variants, mut on_demand] = [0u64; 3];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
+            if working_set && !pending.computes() && !drawn_before(pending.key()) {
+                on_demand += 1;
+                return Arc::new(pending);
+            }
             let p = shared(pending);
             queue(&p);
             queued += 1;
@@ -1507,10 +1547,11 @@ fn listed() {
             None => 0,
         };
         tracing::info!(
-            listed = queued + without_shader,
+            listed = queued + without_shader + on_demand,
             queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
+            on_demand,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
@@ -2700,6 +2741,15 @@ mod tests {
     }
 
     #[test]
+    fn drawn_hold_requires_a_populated_catalog_and_disables_during_preload() {
+        assert!(use_drawn_hold(Some(" Drawn "), 200, false));
+        assert!(!use_drawn_hold(Some("drawn"), 199, false));
+        assert!(!use_drawn_hold(Some("drawn"), 1_845, true));
+        assert!(!use_drawn_hold(None, 1_845, false));
+        assert!(!use_drawn_hold(Some("all"), 1_845, false));
+    }
+
+    #[test]
     fn parse_quad_prewarm_is_on_only_for_one() {
         assert!(!parse_quad_prewarm(None));
         assert!(!parse_quad_prewarm(Some("")));
@@ -2736,6 +2786,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            mesh: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }

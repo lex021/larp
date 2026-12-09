@@ -35,6 +35,10 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// On capped heaps, the unused tail of the raw-view shifts buffer holds
+/// guest-to-host descriptor slots. Zero means no backing descriptor.
+pub const VIEW_REMAP_BASE: u32 = 1_000_000;
+pub const VIEW_REMAP_COUNT: u32 = SLOT_STRIDES_COUNT - VIEW_REMAP_BASE;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -499,8 +503,7 @@ impl Shader {
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
+                    let v = self.bounded_buffer_offset(block, args[at], most);
                     if args.len() <= bounded_stack.len() {
                         bounded_stack[..args.len()].copy_from_slice(args);
                         bounded_stack[at] = v;
@@ -532,6 +535,14 @@ impl Shader {
         all.push(self.m.i32(opcode));
         all.extend_from_slice(args);
         self.m.call(block, f, all)
+    }
+
+    fn bounded_buffer_offset(&mut self, block: usize, offset: V, limit: u32) -> V {
+        if let Some(value) = self.m.int_value(offset) {
+            return self.m.i32((value as u32).min(limit));
+        }
+        let last = self.m.i32(limit);
+        self.op(block, "binary.i32", Attr::ReadNone, self.t.i32, 40, &[offset, last])
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
@@ -1310,9 +1321,7 @@ mod tests {
             let loaded = if use_fast {
                 s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
             } else {
-                let last = s.m.i32(0x7fff_ffc0);
-                let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
-                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, clamped, undef, mask, four])
+                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
             };
             let v0 = s.m.extract(b, loaded, 0);
             let sum = if use_fast {
@@ -1326,9 +1335,7 @@ mod tests {
         if use_fast {
             s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
         } else {
-            let last = s.m.i32(0x7fff_ffc0);
-            let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[store_off, last]);
-            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
+            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
         }
         s.m.terminate(b, Term::Ret);
         s.finish()
@@ -1337,6 +1344,17 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn constant_buffer_offsets_use_unsigned_bounds() {
+        let mut s = Shader::new(false);
+        let limit = 0x7fff_ffc0;
+        for (input, expected) in [(0, 0), (limit, limit), (limit + 4, limit), (u32::MAX, limit)] {
+            let offset = s.m.i32(input);
+            let actual = s.bounded_buffer_offset(s.entry, offset, limit);
+            assert_eq!(s.m.int_value(actual), Some(i64::from(expected)));
+        }
     }
 }
 

@@ -123,14 +123,13 @@ ByteAddressBuffer table_lists : register(t252, space1);
 // the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
 
-static const uint TITLE_SLOTS_END = TITLE_LIMIT;  // the null slot that ends the title's slots
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
 
 // The view slot of the descriptor at byte `b` of a table (`table` its user-data dword).
 uint table_entry(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }
 uint table_slot(uint table, uint b) { return min(table_entry(table, b), NULL_SLOT); }
 // The view slot of the descriptor the console loads from the resource heap at byte `b` (s[6:7] + b).
-uint heap_slot(uint b) { return min(b >> 5u, TITLE_SLOTS_END); }
+uint heap_slot(uint b) { return title_view_slot(b >> 5u, view_shifts); }
 
 // A view of the heap: its slot and the bytes its raw view begins before the console's.
 struct View { uint slot; uint shift; };

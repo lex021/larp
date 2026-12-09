@@ -611,6 +611,13 @@ ShadowRaysHit shadow_rays_miss(float tmax)
 //   let one go on that the console would have ended.
 // - The LDS stack and the walk's registers are gone with the walk.
 // - `kind` and `bound`: the hit kind the walk is entered with and the matched path's bound (shadow_rays_body_at).
+#ifdef LARP_NO_RT_SHADOWS
+#define LARP_SHADOW_TRACE(scene, origin, tmin, direction, tmax, pass, sampler) shadow_rays_miss(tmax)
+#define LARP_SHADOW_TRACE_AT(scene, origin, tmin, direction, tmax, pass, sampler, kind, bound) shadow_rays_miss(tmax)
+#else
+#define LARP_SHADOW_TRACE shadow_rays_trace
+#define LARP_SHADOW_TRACE_AT shadow_rays_trace_at
+
 ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3 origin, float tmin, float3 direction,
                                    float tmax, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
 {
@@ -671,3 +678,4 @@ ShadowRaysHit shadow_rays_trace(RaytracingAccelerationStructure scene, float3 or
 {
     return shadow_rays_trace_at(scene, origin, tmin, direction, tmax, p, s0, 0u, 0.0f);
 }
+#endif

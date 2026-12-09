@@ -178,3 +178,4 @@ Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware te
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
 
+For GTX 1070 Ti/Pascal changes, hardware details, replay measurements, and current limits, see [the Pascal build status](docs/pascal-build-status.md).

@@ -311,6 +311,158 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 }
 "#;
 
+const MESH_SOURCE: &str = r#"
+#ifdef MESH_SINGLE
+#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), UAV(u1), UAV(u2)"
+cbuffer Record : register(b0) {
+    uint maxGroups; uint verticesPerGroup; uint threadsPerGroup; uint flags; uint argsOffset;
+};
+#else
+#define RS "RootConstants(num32BitConstants=15, b0), SRV(t0), UAV(u1), UAV(u2), SRV(t1)"
+cbuffer Record : register(b0) {
+    uint stride; uint records; uint maxGroups; uint verticesPerGroup;
+    uint threadsPerGroup; uint flags; uint argsOffset; uint countOffset;
+    uint addressLow; uint addressHigh; uint sliceBytes; uint batchSize;
+    uint indexLow; uint indexHigh; uint indexSliceBytes;
+};
+ByteAddressBuffer count : register(t1);
+#endif
+ByteAddressBuffer args : register(t0);
+RWByteAddressBuffer budget : register(u1);
+RWByteAddressBuffer outputArgs : register(u2);
+uint acceptedGroups(uint3 xyz) {
+    uint groups = xyz.y == 1 && xyz.z == 1 && xyz.x <= maxGroups ? xyz.x : 0;
+    uint costPerGroup = max(threadsPerGroup, verticesPerGroup);
+    if (groups != 0) {
+        uint cost = groups * costPerGroup;
+        // The budget only grows during this submission. The CAS below
+        // verifies a possibly stale low load and retries with the current value.
+        uint before = budget.Load(0);
+        [allow_uav_condition]
+        while (before < (1u << 27) && cost <= (1u << 27) - before) {
+            uint previous;
+            budget.InterlockedCompareExchange(0, before, before + cost, previous);
+            if (previous == before) break;
+            before = previous;
+        }
+        if (before >= (1u << 27) || cost > (1u << 27) - before) groups = 0;
+    }
+    if ((flags & 2) != 0) {
+        uint requested = min(xyz.x, 65535u);
+        uint at = (flags & 4) != 0 ? 56 : 40;
+        uint unused;
+        budget.InterlockedAdd(at, requested, unused);
+        budget.InterlockedAdd(at + 4, groups, unused);
+        budget.InterlockedAdd(at + 8, uint(requested == 0), unused);
+        budget.InterlockedAdd(at + 12, uint(requested != groups), unused);
+    }
+    return groups;
+}
+
+void writeRecord(uint at, uint groups) {
+    // DISPATCH at +0, DRAW or DRAW_INDEXED at +12.
+    outputArgs.Store3(at, uint3(groups, 1, 1));
+    outputArgs.Store4(at + 12, uint4(groups * verticesPerGroup, 1, 0, 0));
+    outputArgs.Store(at + 28, 0);
+    // Carry the actual count into compaction and both indirect executions.
+    uint triangles = groups * (verticesPerGroup / 3);
+    uint active = uint(groups != 0);
+    outputArgs.Store3(at + 32, uint3(min((triangles + 127) / 128, 128), 1, 1));
+    outputArgs.Store3(at + 44, uint3(active, 1, 1));
+    outputArgs.Store(at + 56, active);
+}
+
+#ifdef MESH_SINGLE
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    writeRecord(0, acceptedGroups(args.Load3(argsOffset)));
+}
+#else
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint activeRecords = records;
+    if ((flags & 1) != 0) activeRecords = min(records, count.Load(countOffset));
+    if (batchSize != 0) {
+        // A lane owns one small batch and writes its active records in order.
+        uint first = id.x * batchSize;
+        if (first >= records) return;
+        uint end = min(first + batchSize, records);
+        uint recordBytes = indexSliceBytes != 0 ? 64 : 48;
+        uint drawOffset = indexSliceBytes != 0 ? 32 : 24;
+        uint slot = 0;
+        for (uint n = first; n < min(end, activeRecords); ++n) {
+            uint groups = acceptedGroups(args.Load3(argsOffset + n * stride));
+            if (groups == 0) continue;
+            uint at = (first + slot) * recordBytes;
+            uint low = addressLow + slot * sliceBytes;
+            uint2 address = uint2(low, addressHigh + uint(low < addressLow));
+            outputArgs.Store2(at, address);
+            if (indexSliceBytes != 0) {
+                uint idx = slot * indexSliceBytes;
+                uint indexAddress = indexLow + idx;
+                outputArgs.Store2(at + 8, uint2(indexAddress, indexHigh + uint(indexAddress < indexLow)));
+                outputArgs.Store3(at + 16, uint3(groups, 1, 1));
+                outputArgs.Store2(at + 32, address);
+                outputArgs.Store4(at + 40, uint4(groups * verticesPerGroup, 1, idx / 4, 0));
+                outputArgs.Store(at + 56, 0);
+            } else {
+                outputArgs.Store3(at + 8, uint3(groups, 1, 1));
+                outputArgs.Store2(at + 24, address);
+                outputArgs.Store4(at + 32, uint4(groups * verticesPerGroup, 1, 0, 0));
+            }
+            ++slot;
+        }
+        outputArgs.Store(records * recordBytes + drawOffset + id.x * 4, slot);
+        // The separate triangle compactor still examines the whole batch.
+        if (indexSliceBytes == 0) {
+            for (uint n = first + slot; n < end; ++n) {
+                outputArgs.Store(n * recordBytes + 8, 0);
+            }
+        }
+        return;
+    }
+    if (id.x >= records) return;
+    uint groups = 0;
+    if (id.x < activeRecords) groups = acceptedGroups(args.Load3(argsOffset + id.x * stride));
+    writeRecord(id.x * 64, groups);
+}
+#endif
+"#;
+
+pub(crate) const MESH_RECORD_BYTES: u32 = 64;
+const MESH_COMPACT_GRID: u64 = 32;
+const MESH_PREFIX_GRID: u64 = 44;
+pub(crate) const MESH_ACTIVE_COUNT: u64 = 56;
+pub(crate) const BATCHED_MESH_RECORD_BYTES: u32 = 48;
+const BATCHED_MESH_DRAW_OFFSET: u64 = 24;
+pub(crate) const BATCHED_INLINE_RECORD_BYTES: u32 = 64;
+const BATCHED_INLINE_DRAW_OFFSET: u64 = 32;
+
+/// Counters go behind both argument streams, including their stride padding.
+pub(crate) struct MeshBatch {
+    pub(crate) address: u64,
+    pub(crate) slice_bytes: u32,
+    pub(crate) size: u32,
+    /// Base address and per-command slice of the index buffer, when the mesh exports indices.
+    pub(crate) indices: Option<(u64, u32)>,
+}
+
+impl MeshBatch {
+    pub(crate) fn record_bytes(&self) -> u32 {
+        if self.indices.is_some() { BATCHED_INLINE_RECORD_BYTES } else { BATCHED_MESH_RECORD_BYTES }
+    }
+
+    pub(crate) fn draw_offset(&self) -> u64 {
+        if self.indices.is_some() { BATCHED_INLINE_DRAW_OFFSET } else { BATCHED_MESH_DRAW_OFFSET }
+    }
+
+    pub(crate) fn counts_offset(&self, records: u32) -> u64 {
+        u64::from(records) * u64::from(self.record_bytes()) + self.draw_offset()
+    }
+}
+
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -347,11 +499,15 @@ fn make() -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
+    make_from(device, SOURCE, root_signature(device)?)
 }
 
 /// The clamp compiled from `source`.
-fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+fn make_from(
+    device: &ID3D12Device,
+    source: &str,
+    root: ID3D12RootSignature,
+) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -384,7 +540,6 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = root_signature(device)?;
     // SAFETY: the blob's own bytes.
     unsafe {
         let bytes =
@@ -413,6 +568,399 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
         ],
     )
+}
+
+fn make_mesh_clamp(device: &ID3D12Device, single: bool) -> windows::core::Result<Clamp> {
+    use crate::host::{root_param_constants, root_param_descriptor, root_signature_from_params};
+    let params = [
+        root_param_constants(0, if single { 5 } else { 15 }),
+        root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+        root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+        root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
+        root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+    ];
+    let root = root_signature_from_params(device, &params[..if single { 4 } else { 5 }])?;
+    if single {
+        make_from(device, &format!("#define MESH_SINGLE 1\n{MESH_SOURCE}"), root)
+    } else {
+        make_from(device, MESH_SOURCE, root)
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a Windows D3D12 adapter"]
+fn mesh_argument_shader_matches_its_host_root_signature() {
+    let device = &host().expect("D3D12 host").device;
+    for single in [false, true] {
+        make_mesh_clamp(device, single).expect("mesh indirect argument pipeline");
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Windows D3D12"]
+fn indexed_mesh_batch_gpu_arguments() {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::core::Interface;
+
+    const BYTES: u64 = 512;
+    // SAFETY: all COM objects, command storage and fence stay alive until
+    // the queue completes. Mapped ranges are bounded by BYTES.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let warp: IDXGIAdapter = factory.EnumWarpAdapter().unwrap();
+        let mut device = None::<ID3D12Device>;
+        D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+        let device = device.unwrap();
+        let clamp = make_mesh_clamp(&device, false).unwrap();
+        let single = make_mesh_clamp(&device, true).unwrap();
+        let scan = mesh_index_phase(&device, 1, mesh_index_root(&device).unwrap()).unwrap();
+        let buffer = |kind, state, flags| {
+            let mut resource = None::<ID3D12Resource>;
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: BYTES, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: flags, ..Default::default()
+            };
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut resource).unwrap();
+            resource.unwrap()
+        };
+        let input = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+        let budget = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let output = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let readback = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
+        let metadata = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+        let scanned = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let scan_readback = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
+        let single_output = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let single_readback = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
+        let mut mapped = std::ptr::null_mut();
+        input.Map(0, None, Some(&mut mapped)).unwrap();
+        // The first batch contains an empty and an out-of-range record. The
+        // fifth record lies beyond the GPU count (4). The last word is zero.
+        mapped.cast::<[u32; 17]>().write_unaligned([3, 1, 1, 0, 1, 1, 5, 1, 1, 21, 1, 1, 9, 1, 1, 4, 0]);
+        mapped.cast::<u32>().add(17).write_unaligned((1 << 27) - 6 * 32);
+        input.Unmap(0, None);
+        let mut tile_data = [0u32; BYTES as usize / 4];
+        let counts = [2, 0, 5, 6, 2, 41, 3, 5, 19, 11, 0, 62, 1, 0, 28, 4, 17];
+        for (i, &count) in counts.iter().enumerate() {
+            tile_data[i * 5] = count;
+        }
+        metadata.Map(0, None, Some(&mut mapped)).unwrap();
+        mapped.cast::<[u32; BYTES as usize / 4]>().write_unaligned(tile_data);
+        metadata.Unmap(0, None);
+
+        let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).unwrap();
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, &clamp.pso).unwrap();
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let constants: [u32; 15] = [12, 5, 16, 6, 32, 3, 0, 60, 0xffff_ff00, 1, 512, 4, 0xffff_ff00, 3, 256];
+        list.CopyBufferRegion(&budget, 0, &input, 64, 4);
+        for offset in (40..72).step_by(4) {
+            list.CopyBufferRegion(&budget, offset, &input, 64, 4);
+        }
+        list.ResourceBarrier(&[crate::host::transition(&budget, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        list.SetComputeRootSignature(&clamp.root);
+        list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+        list.SetComputeRootShaderResourceView(1, input.GetGPUVirtualAddress());
+        list.SetComputeRootUnorderedAccessView(2, budget.GetGPUVirtualAddress());
+        list.SetComputeRootUnorderedAccessView(3, output.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(4, input.GetGPUVirtualAddress());
+        list.Dispatch(1, 1, 1);
+        list.ResourceBarrier(&[
+            crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            crate::host::transition(&budget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        ]);
+        list.CopyBufferRegion(&readback, 0, &output, 0, BYTES);
+        list.CopyBufferRegion(&readback, 384, &budget, 40, 32);
+        list.ResourceBarrier(&[crate::host::transition(&budget, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        list.CopyBufferRegion(&budget, 0, &input, 68, 4);
+        list.ResourceBarrier(&[crate::host::transition(&budget, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        list.SetPipelineState(&single.pso);
+        list.SetComputeRootSignature(&single.root);
+        list.SetComputeRootShaderResourceView(1, input.GetGPUVirtualAddress());
+        list.SetComputeRootUnorderedAccessView(2, budget.GetGPUVirtualAddress());
+        // Two draws fit exactly, the others are empty, exceed the group
+        // limit, or meet an exhausted budget. Output is written at each slot.
+        for (i, offset) in [0u32, 12, 0, 36, 24].into_iter().enumerate() {
+            let config = [16u32, 6, 32, 0, offset];
+            list.SetComputeRoot32BitConstants(0, config.len() as u32, config.as_ptr().cast(), 0);
+            list.SetComputeRootUnorderedAccessView(3, single_output.GetGPUVirtualAddress() + i as u64 * 64);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            }]);
+        }
+        list.ResourceBarrier(&[
+            crate::host::transition(&single_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            crate::host::transition(&budget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        ]);
+        list.CopyBufferRegion(&single_readback, 0, &single_output, 0, 320);
+        list.CopyBufferRegion(&single_readback, 320, &budget, 0, 4);
+        list.CopyBufferRegion(&scanned, 0, &metadata, 0, BYTES);
+        list.ResourceBarrier(&[crate::host::transition(&scanned, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        list.SetComputeRootSignature(&scan.root);
+        list.SetPipelineState(&scan.pso);
+        let config: [u32; 13] = [128, 4, 512, 0, 17, 0, 0, 384, 0, 0, 17, 0x1000, 2];
+        list.SetComputeRoot32BitConstants(0, config.len() as u32, config.as_ptr().cast(), 0);
+        list.SetComputeRootShaderResourceView(1, metadata.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(2, input.GetGPUVirtualAddress());
+        list.SetComputeRootUnorderedAccessView(3, scanned.GetGPUVirtualAddress());
+        list.Dispatch(1, 1, 1);
+        list.ResourceBarrier(&[crate::host::transition(&scanned, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.CopyBufferRegion(&scan_readback, 0, &scanned, 0, BYTES);
+        list.Close().unwrap();
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        queue.Signal(&fence, 1).unwrap();
+        let done = CreateEventW(None, false, false, None).unwrap();
+        let wait = fence.SetEventOnCompletion(1, done).map(|()| WaitForSingleObject(done, 10_000));
+        CloseHandle(done).unwrap();
+        assert_eq!(wait.unwrap(), WAIT_OBJECT_0);
+        device.GetDeviceRemovedReason().unwrap();
+
+        readback.Map(0, None, Some(&mut mapped)).unwrap();
+        let words = mapped.cast::<[u32; BYTES as usize / 4]>().read_unaligned();
+        readback.Unmap(0, None);
+        single_readback.Map(0, None, Some(&mut mapped)).unwrap();
+        let records = std::slice::from_raw_parts(mapped.cast::<u32>(), 81);
+        for (i, groups) in [3, 0, 3, 0, 0].into_iter().enumerate() {
+            let record = &records[i * 16..][..15];
+            let active = u32::from(groups != 0);
+            assert_eq!(record, &[groups, 1, 1, groups * 6, 1, 0, 0, 0, active, 1, 1, active, 1, 1, active]);
+        }
+        assert_eq!(records[80], 1 << 27);
+        single_readback.Unmap(0, None);
+        scan_readback.Map(0, None, Some(&mut mapped)).unwrap();
+        let prefixes = mapped.cast::<[u32; BYTES as usize / 4]>().read_unaligned();
+        scan_readback.Unmap(0, None);
+        let mut sum = 0;
+        for (i, count) in counts.into_iter().enumerate() {
+            assert_eq!(prefixes[i * 5], sum, "mesh tile {i}");
+            sum += count;
+        }
+        assert_eq!(&prefixes[96..100], &[0x1000, 2, sum * 3, 1]);
+        assert_eq!(words[0..7], [0xffff_ff00, 1, 0xffff_ff00, 3, 3, 1, 1]);
+        assert_eq!(words[8..15], [0xffff_ff00, 1, 18, 1, 0, 0, 0]);
+        assert_eq!(words[16..23], [0x100, 2, 0, 4, 5, 1, 1]);
+        assert_eq!(words[24..31], [0x100, 2, 30, 1, 64, 0, 0]);
+        assert_eq!(words[88..90], [2, 0], "count for each batch");
+        assert_eq!(words[96..100], [29, 8, 1, 1], "requested, accepted, empty, changed");
+        assert_eq!(words[100..104], [0; 4], "no speculative work");
+    }
+}
+
+pub(crate) fn mesh_arguments_available() -> bool {
+    mesh_clamp(false).is_some()
+}
+
+pub(crate) fn mesh_counts_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_COUNTS").is_ok_and(|value| value == "1"))
+}
+
+fn mesh_clamp(single: bool) -> Option<&'static Clamp> {
+    static CLAMPS: [std::sync::OnceLock<Option<Clamp>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    CLAMPS[usize::from(single)].get_or_init(|| {
+        let device = &host()?.device;
+        make_mesh_clamp(device, single).inspect_err(|error| {
+            tracing::warn!(%error, single, "compute mesh indirect argument translation unavailable");
+        }).ok()
+    }).as_ref()
+}
+
+/// Prepare matched Dispatch and Draw records on the GPU, including the
+/// current indirect count. The source buffers are left intact.
+pub(crate) fn mesh_arguments(
+    list: &HostList,
+    (args, offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    [stride, records, groups, vertices, threads]: [u32; 5],
+    batch: Option<&MeshBatch>,
+    lookahead: bool,
+) -> Option<(ID3D12Resource, u64)> {
+    let len = validate_layout((10, stride, records), offset, count.map(|(_, at)| at))?;
+    if records == 0 || offset.checked_add(len)? > u64::from(u32::MAX)
+        || count.is_some_and(|(_, at)| at > u64::from(u32::MAX - 4))
+    {
+        return None;
+    }
+    let single = (records == 1 && count.is_none() && batch.is_none() && !lookahead)
+        .then(|| mesh_clamp(true)).flatten();
+    let clamp = single.or_else(|| mesh_clamp(false))?;
+    // The draw signature starts inside each record. Leave room for D3D12
+    // to validate the full stride at the end of its command stream.
+    let bytes = match batch {
+        Some(batch) => batch.counts_offset(records) + u64::from(records.div_ceil(batch.size)) * 4,
+        None => u64::from(records) * u64::from(MESH_RECORD_BYTES),
+    };
+    let (output, at) = list.indirect_slot(bytes)?;
+    let budget = list.budget()?;
+    let flags = u32::from(count.is_some()) | (u32::from(mesh_counts_enabled()) << 1) | (u32::from(lookahead) << 2);
+    let mut constants = [stride, records, groups, vertices, threads, flags,
+        offset as u32, count.map_or(0, |(_, at)| at as u32), 0, 0, 0, 0, 0, 0, 0];
+    if let Some(batch) = batch {
+        constants[8..12].copy_from_slice(&[
+            batch.address as u32, (batch.address >> 32) as u32, batch.slice_bytes, batch.size,
+        ]);
+        if let Some((address, slice)) = batch.indices {
+            constants[12..].copy_from_slice(&[address as u32, (address >> 32) as u32, slice]);
+        }
+    }
+    let l = &list.list;
+    crate::cardzones::own(list, crate::cardzones::MESH_ARGUMENTS);
+    // SAFETY: the list owns the scratch allocation and its caller holds the two sources.
+    unsafe {
+        l.SetComputeRootSignature(&clamp.root);
+        l.SetPipelineState(&clamp.pso);
+        l.SetComputeRootShaderResourceView(1, args.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(2, budget);
+        l.SetComputeRootUnorderedAccessView(3, output.GetGPUVirtualAddress() + at);
+        if single.is_some() {
+            let constants = [groups, vertices, threads, flags, offset as u32];
+            l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            l.Dispatch(1, 1, 1);
+        } else {
+            l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(4, count.map_or(args, |(buffer, _)| buffer).GetGPUVirtualAddress());
+            let jobs = batch.map_or(records, |batch| records.div_ceil(batch.size));
+            l.Dispatch(jobs.div_ceil(64), 1, 1);
+        }
+    }
+    crate::barriers::wait(list, crate::barriers::Wait::MeshClampAfter);
+    Some((output, at))
+}
+
+pub(crate) const INDEXED_MESH_RECORD_BYTES: u32 = 32;
+// One prefix and four mask words per tile (mesh_indices.hlsl).
+const INDEXED_MESH_TILE_BYTES: u32 = 20;
+
+pub(crate) struct MeshIndices {
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) index_bytes: u32,
+    pub(crate) draw_offset: u32,
+    index_slice_bytes: u32,
+    tiles: u32,
+    records: u32,
+    pipelines: &'static [Clamp; 3],
+}
+
+pub(crate) struct MeshIndexSource<'a> {
+    pub(crate) buffer: &'a ID3D12Resource,
+    pub(crate) offset: u64,
+    pub(crate) stride: u32,
+    pub(crate) compact_dispatch: Option<&'a ID3D12CommandSignature>,
+}
+
+fn mesh_index_root(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    use crate::host::{root_param_constants, root_param_descriptor, root_signature_from_params};
+    root_signature_from_params(device, &[
+        root_param_constants(0, 13),
+        root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+        root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+        root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+    ])
+}
+
+fn mesh_index_phase(device: &ID3D12Device, phase: u32, root: ID3D12RootSignature) -> windows::core::Result<Clamp> {
+    let source = format!("#define PHASE {phase}\n{}", include_str!("mesh_indices.hlsl"));
+    make_from(device, &source, root)
+}
+
+impl MeshIndices {
+    pub(crate) fn new(
+        list: &HostList,
+        output: larp_shader::emit::MeshOutput,
+        groups: u32,
+        records: u32,
+    ) -> Option<Self> {
+        let primitives = output.primitives.checked_mul(groups)?;
+        let tiles = primitives.div_ceil(128);
+        if !(1..=65_535).contains(&tiles) {
+            return None;
+        }
+        let index_slice_bytes = primitives.checked_mul(12)?;
+        let index_bytes = index_slice_bytes.checked_mul(records)?;
+        let tile_bytes = tiles.checked_mul(records)?.checked_mul(INDEXED_MESH_TILE_BYTES)?;
+        let draw_offset = index_bytes.checked_add(tile_bytes)?.checked_next_multiple_of(32)?;
+        let bytes = u64::from(draw_offset) + u64::from(records * INDEXED_MESH_RECORD_BYTES);
+        // Avoid introducing long compaction passes and large allocations on
+        // commands where the indexed scratch cannot be kept comfortably.
+        if bytes > 16 << 20 {
+            return None;
+        }
+        static PIPELINES: std::sync::OnceLock<Option<[Clamp; 3]>> = std::sync::OnceLock::new();
+        let pipelines = PIPELINES.get_or_init(|| {
+            let device = &host()?.device;
+            let make = || {
+                let root = mesh_index_root(device)?;
+                let phase = |phase| mesh_index_phase(device, phase, root.clone());
+                Ok([phase(0)?, phase(1)?, phase(2)?])
+            };
+            let result: windows::core::Result<_> = make();
+            result.inspect_err(|error| tracing::warn!(%error, "Pascal mesh index compaction unavailable")).ok()
+        }).as_ref()?;
+        let buffer = list.mesh_indices(bytes)?;
+        Some(Self { buffer, index_bytes, draw_offset, index_slice_bytes, tiles, records, pipelines })
+    }
+
+    pub(crate) fn record(
+        &self,
+        list: &HostList,
+        geometry: &ID3D12Resource,
+        output: larp_shader::emit::MeshOutput,
+        slice_bytes: u32,
+        direct_groups: u32,
+        args: Option<MeshIndexSource<'_>>,
+    ) {
+        let args = args.unwrap_or(MeshIndexSource {
+            buffer: geometry, offset: 0, stride: 0, compact_dispatch: None,
+        });
+        let l = &list.list;
+        crate::cardzones::own(list, crate::cardzones::MESH_COMPACTION);
+        // SAFETY: the list owns all scratch resources. The caller has made
+        // geometry readable and the index buffer writable.
+        unsafe {
+            let address = geometry.GetGPUVirtualAddress();
+            let constants = [
+                output.primitives, output.vertex_dwords, output.group_dwords() * 4, slice_bytes,
+                self.tiles, self.index_slice_bytes, self.index_bytes, self.draw_offset,
+                args.offset as u32, args.stride, direct_groups, address as u32, (address >> 32) as u32,
+            ];
+            let uav = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::transmute_copy(&self.buffer),
+                    }),
+                },
+                ..Default::default()
+            };
+            l.SetComputeRootSignature(&self.pipelines[0].root);
+            l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, address);
+            l.SetComputeRootShaderResourceView(2, args.buffer.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(3, self.buffer.GetGPUVirtualAddress());
+            for (phase, pipeline) in self.pipelines.iter().enumerate() {
+                l.SetPipelineState(&pipeline.pso);
+                if let Some(signature) = args.compact_dispatch {
+                    let grid = if phase == 1 { MESH_PREFIX_GRID } else { MESH_COMPACT_GRID };
+                    l.ExecuteIndirect(signature, 1, args.buffer, args.offset + grid, None, 0);
+                } else {
+                    l.Dispatch(if phase == 1 { 1 } else { self.tiles.min(128) }, self.records, 1);
+                }
+                if phase != 2 {
+                    l.ResourceBarrier(std::slice::from_ref(&uav));
+                }
+            }
+        }
+    }
 }
 
 /// Minimum record byte stride for a supported PC indirect argument `kind`.

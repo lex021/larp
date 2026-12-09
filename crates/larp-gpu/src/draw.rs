@@ -364,6 +364,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 pub(crate) struct State {
     hud_radar_group: u8,
     pipeline: usize,
+    mesh_windows: Vec<MeshArgumentWindow>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -820,6 +821,71 @@ impl Drop for State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
     }
+}
+
+const MESH_OUTPUT_BYTES: u64 = 32 * 1024 * 1024;
+// Keep the same per-list scratch ceiling as the two-record path: 2 × 8 MiB.
+const MESH_BATCH_BYTES: u64 = 16 * 1024 * 1024;
+const MESH_WINDOW_RECORDS: u64 = 16;
+const MESH_WINDOW_STREAMS: usize = 4;
+static MESH_WINDOW_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn report_mesh_windows(frames: f64) {
+    let [single, prepared, reused, skipped] = MESH_WINDOW_COUNTS.each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed) as f64 / frames);
+    if single + prepared + reused > 0.0 {
+        tracing::info!(target: "larp_gpu::cardzones",
+            "Pascal indirect windows per frame: {single:.1} dispatched singly, {prepared:.1} windows prepared, \
+             {reused:.1} reused records, {skipped:.1} intermediate records passed over");
+    }
+}
+
+struct MeshArgumentWindow {
+    refresh: (u64, u64),
+    epoch: u64,
+    source: std::sync::Weak<crate::shadow::Shadow>,
+    limits: [u32; 3],
+    last: u64,
+    step: u32,
+    queued: Option<(ID3D12Resource, u64, u32)>,
+}
+
+/// A forward jump can land inside the already prepared records, provided
+/// it lands on the original stride and stays inside the prepared window.
+fn mesh_window_jump(distance: u64, step: u32, available: u32) -> Option<u32> {
+    let step = u64::from(step);
+    if step == 0 || distance == 0 || !distance.is_multiple_of(step) {
+        return None;
+    }
+    let passed = distance / step - 1;
+    (passed < u64::from(available)).then_some(passed as u32)
+}
+
+#[test]
+fn mesh_window_reuses_aligned_forward_jumps() {
+    assert_eq!(mesh_window_jump(16, 16, 4), Some(0));
+    assert_eq!(mesh_window_jump(48, 16, 4), Some(2));
+    assert_eq!(mesh_window_jump(64, 16, 4), Some(3));
+    assert_eq!(mesh_window_jump(80, 16, 4), None);
+    assert_eq!(mesh_window_jump(20, 16, 4), None);
+    assert_eq!(mesh_window_jump(16, 16, 0), None);
+    assert_eq!(mesh_window_jump(0, 16, 4), None);
+    assert_eq!(mesh_window_jump(16, 0, 4), None);
+}
+
+#[derive(Clone, Copy)]
+enum MeshRecord<'a> {
+    Groups(u32),
+    Indirect(&'a ID3D12Resource, u64, &'a ID3D12CommandSignature, &'a ID3D12CommandSignature),
+    Batched {
+        commands: &'a ID3D12Resource,
+        offset: u64,
+        records: u32,
+        signatures: &'a [ID3D12CommandSignature; 2],
+        count_offset: Option<u64>,
+        layout: &'a crate::indirect::MeshBatch,
+        inline: Option<(&'a HostPipeline, &'a ID3D12Resource, u32)>,
+    },
 }
 
 impl State {
@@ -2272,6 +2338,7 @@ impl State {
         let State {
             hud_radar_group,
             pipeline,
+            mesh_windows,
             heaps,
             graphics,
             compute,
@@ -2332,6 +2399,7 @@ impl State {
         }
         *hud_radar_group = 0;
         *pipeline = 0;
+        mesh_windows.clear();
         *heaps = [0; 2];
         graphics.reuse();
         compute.reuse();
@@ -3022,6 +3090,7 @@ impl State {
         list: &HostList,
         compute: bool,
         writes: bool,
+        table_used: &[UsedResource],
     ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
             0 => None,
@@ -3038,6 +3107,23 @@ impl State {
                 _ => {}
             }
         }
+        // Raw pointers can also refer to the buffers named by the shader's
+        // tables. Make their backing pages available before dispatch.
+        for used in table_used {
+            let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(used.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(used.table_offset_dwords) * 4;
+            if self.heap_of(handle).is_some()
+                && let Some(view) = crate::descriptor::view(handle)
+                && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
+                && len != 0
+            {
+                addresses.push(address);
+            }
+        }
+        addresses.sort_unstable();
+        addresses.dedup_by_key(|address| *address >> 16);
         let ready = crate::memory::ready(list, heap, &addresses, &constants, writes);
         self.scratch.addresses = addresses;
         self.scratch.constants = constants;
@@ -3246,6 +3332,17 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_from(list, p, compute, compute, None)
+    }
+
+    fn bind_from(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        compute: bool,
+        title_compute: bool,
+        mesh_output: Option<(u64, Option<u64>)>,
+    ) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
@@ -3256,15 +3353,22 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
+        if compute {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+        } else if crate::cardzones::draws_by_pipeline() {
+            let key = p.pso.as_raw() as u64 ^ self.targets_key.rotate_left(21);
+            crate::cardzones::mark(list, key, || {
+                let pipeline = crate::cardzones::pipeline(p);
+                let target = self.targets_name();
+                format!("{pipeline}{}{target}", crate::cardzones::TARGET_SEPARATOR).into()
+            });
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
-        self.watch_picks(p, compute);
+        self.watch_picks(p, title_compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -3320,6 +3424,12 @@ impl State {
                 crate::bvh::walker_bound(&stage.shader.hash);
             }
             if stage.walks_listed {
+                if !crate::rt::supports_ray_queries() {
+                    // There is no console BVH builder on this path. The
+                    // translated traversal has no valid structures to read.
+                    once!(shader = %stage.shader.hash, "ray traversal: console BVH unavailable on this device");
+                    return false;
+                }
                 crate::rt::walks_bound(&stage.shader.hash);
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
@@ -3340,7 +3450,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                match self.table_lists(list, t, plan, title_compute, &mut made) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -3353,7 +3463,7 @@ impl State {
                 if !plan.table_used.is_empty() {
                     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
                 }
-                self.sampler_tables(list, &plan.table_used, compute);
+                self.sampler_tables(list, &plan.table_used, title_compute);
                 None
             };
             #[cfg(feature = "diagnostics")]
@@ -3375,7 +3485,7 @@ impl State {
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
                 let writes = writes && t.stores_by_address;
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let Some(ready) = self.memory_ready(list, title_compute, writes, &plan.table_used) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
                 };
@@ -3389,7 +3499,7 @@ impl State {
                 values.resize(dwords as usize, 0);
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
+                        let roots = if title_compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
                             self.memo.find(a, 1, Asker::ViewBias)
                         });
@@ -3397,7 +3507,7 @@ impl State {
                     }
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            self.host_word(title_compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
                     let listed = made
@@ -3405,7 +3515,7 @@ impl State {
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                        None => self.user_value(title_compute, u.slot, u.root, u.dword),
                     };
                 }
                 // SAFETY: an open list; `values` covers the parameter.
@@ -3417,6 +3527,13 @@ impl State {
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if srv && slot == 0 && p.mesh_fallback.is_some() && stage.shader.stage == "vertex"
+                        && let Some((address, _)) = mesh_output
+                    {
+                        // SAFETY: the command list owns the geometry buffer.
+                        unsafe { self.sent.set(list, compute, param, Arg::Srv, address) };
+                        continue;
+                    }
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -3431,7 +3548,7 @@ impl State {
                         // query traces (`crate::rt`).
                         let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
                         let title = plan.structure_user[k as usize]
-                            .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
+                            .and_then(|(slot, dword)| self.structure_view_address(title_compute, slot, dword));
                         let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
                             return false;
                         };
@@ -3473,7 +3590,7 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
+                    let Some(&Root::View(address, size)) = self.roots_ref(title_compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
@@ -3508,6 +3625,19 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == larp_shader::emit::SLOT_MESH_OUTPUT
+                    && let Some((address, _)) = mesh_output
+                {
+                    // SAFETY: the command list owns the geometry buffer.
+                    unsafe { self.sent.set(list, compute, param, Arg::Uav, address) };
+                    continue;
+                }
+                if slot == larp_shader::emit::SLOT_MESH_INDICES {
+                    let Some((_, Some(address))) = mesh_output else { return false };
+                    // SAFETY: the command list owns the index buffer.
+                    unsafe { self.sent.set(list, compute, param, Arg::Uav, address) };
+                    continue;
+                }
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
                     // to structure view k (`crate::rt`; a replacement that declares positions).
@@ -3540,7 +3670,7 @@ impl State {
                     }
                     continue;
                 }
-                let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                let address = match self.roots_ref(title_compute).get(usize::from(slot)) {
                     Some(&Root::View(address, _)) => Some(address),
                     _ => {
                         once!(slot, "root view: a shader writes through one the title did not set");
@@ -4187,6 +4317,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        self.mesh_windows.clear();
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -4208,6 +4339,8 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
+                shaders = ?crate::pipeline::shaders(self.pipeline as This),
+                reason = crate::pipeline::unavailable(self.pipeline as This),
                 "dispatch: dropped, no host pipeline"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5046,6 +5179,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        self.mesh_windows.clear();
         if self.masked_out() {
             return;
         }
@@ -5060,7 +5194,14 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
+        let translated = crate::pipeline::host_pipeline(self.pipeline as This)
+            .filter(|p| p.mesh_fallback.is_some());
+        let ran = if let Some(p) = translated {
+            let p = self.quad_pipeline(p);
+            let mesh = p.mesh_fallback.as_ref().expect("compute mesh");
+            crate::mesh_ab::marked(list, &mesh.source.hash, || self.draw_mesh_groups(list, p, x))
+        } else {
+            self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
@@ -5085,13 +5226,546 @@ impl State {
                     true
                 }
                 Err(_) => false,
-            };
+            }
+        };
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    fn draw_mesh_groups(&mut self, list: &HostList, p: &HostPipeline, groups: u32) -> bool {
+        let mesh = p.mesh_fallback.as_ref().expect("compute mesh");
+        let bytes = u64::from(mesh.output.group_dwords()) * u64::from(groups) * 4;
+        if groups == 0 {
+            return true;
+        }
+        let compare = crate::mesh_ab::wants(&mesh.source.hash);
+        if !compare && let Some(split) = &mesh.split
+            && self.draw_split_mesh(list, split, mesh.output.primitives, groups, None)
+        {
+            return true;
+        }
+        if bytes > MESH_OUTPUT_BYTES {
+            once!(groups, bytes, "compute mesh dispatch exceeds scratch capacity");
+            return false;
+        }
+        let Some(output) = list.mesh_output(bytes, 1) else { return false };
+        if compare && let Some(split) = &mesh.split && let Some(ran) = self.measure_mesh_pair(
+            list, p, |state| state.draw_split_mesh(list, split, mesh.output.primitives, groups, None),
+            |state| state.draw_mesh_record(list, p, &output, MeshRecord::Groups(groups), groups, 0, [false, false]),
+        ) {
+            return ran;
+        }
+        self.draw_mesh_record(list, p, &output, MeshRecord::Groups(groups), groups, 0, [false, false])
+    }
+
+    fn draw_mesh_indirect(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        (source, address, remaining): (&std::sync::Arc<crate::shadow::Shadow>, u64, u64),
+        count: Option<(&ID3D12Resource, u64)>,
+        stride: u32,
+        max: u32,
+    ) -> bool {
+        let mesh = p.mesh_fallback.as_ref().expect("compute mesh");
+        let group_bytes = u64::from(mesh.output.group_dwords()) * 4;
+        if max > 4096 || group_bytes == 0 {
+            once!(max, group_bytes, "indirect compute mesh exceeds supported bounds");
+            return false;
+        }
+        if !crate::indirect::mesh_arguments_available() {
+            return false;
+        }
+        let (Some(dispatch), Some(draw)) = (host_signature(2, 12), host_signature(0, 16)) else { return false };
+        let Some((output, groups)) = list.indirect_mesh_output(group_bytes) else { return false };
+        // All exports go into disjoint geometry slices. A shader with title
+        // memory writes still runs compute and graphics in the original order.
+        let read_only = !p.stages.iter().chain(&mesh.compute.stages).any(|s| {
+            let t = s.translated();
+            t.replaced || t.stores || t.stores_images || t.stores_by_address
+        });
+        let batch = (max > 1 && read_only).then(|| {
+            let slice_bytes = (group_bytes * u64::from(groups)).next_multiple_of(256);
+            let (size, buffer) = [8, 4, 2].into_iter()
+                .filter(|&size| size <= max)
+                .filter(|&size| slice_bytes * u64::from(size) <= MESH_BATCH_BYTES)
+                .find_map(|size| list.mesh_output(slice_bytes, size).map(|buffer| (size, buffer)))?;
+            // SAFETY: the command list owns the committed geometry buffer.
+            let address = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut batch = crate::indirect::MeshBatch { address, slice_bytes: slice_bytes as u32, size, indices: None };
+            let primitives = groups.checked_mul(mesh.output.primitives)?;
+            let inline = (!mesh.preserves_primitive_ids && primitives >= 128 && indexed_mesh_enabled())
+                .then(|| {
+                    let index_slice = primitives.checked_mul(12)?.checked_next_multiple_of(256)?;
+                    let bytes = index_slice.checked_mul(size)?;
+                    if bytes > 16 << 20 { return None; }
+                    let compute = mesh.inline_pipeline.get_or_init(|| mesh.source.make_inline_mesh()).as_ref()?;
+                    let signatures = mesh.inline_batch_signatures.get_or_init(|| mesh_batch_signatures(p, compute, true)).as_ref()?;
+                    let indices = list.mesh_indices(u64::from(bytes))?;
+                    // SAFETY: the command list owns the dedicated index scratch.
+                    batch.indices = Some((unsafe { indices.GetGPUVirtualAddress() }, index_slice));
+                    Some((signatures, (compute, indices, bytes)))
+                }).flatten();
+            let (signatures, inline) = match inline {
+                Some((signatures, inline)) => (signatures, Some(inline)),
+                None => (mesh.batch_signatures.get_or_init(|| mesh_batch_signatures(p, &mesh.compute, false)).as_ref()?, None),
+            };
+            Some((signatures, buffer, batch, inline))
+        }).flatten();
+        let limits = [groups, mesh.output.primitives * 3, mesh.output.threads];
+        let arguments = if max == 1 && count.is_none() && read_only {
+            self.mesh_window_arguments(list, source, address, remaining, stride, limits)
+        } else {
+            self.mesh_windows.clear();
+            let [groups, vertices, threads] = limits;
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            crate::indirect::mesh_arguments(
+                list, (&source.buffer, source.offset(address)), count, [stride, max, groups, vertices, threads],
+                batch.as_ref().map(|(_, _, batch, _)| batch),
+                false,
+            )
+        };
+        let Some((commands, offset)) = arguments else { return false };
+        if let Some((signatures, buffer, batch, inline)) = batch {
+            let counts_start = offset + batch.counts_offset(max);
+            for i in (0..max).step_by(batch.size as usize) {
+                let at = offset + u64::from(i) * u64::from(batch.record_bytes());
+                let records = (max - i).min(batch.size);
+                let count_offset = Some(counts_start + u64::from(i / batch.size) * 4);
+                let inline = inline.as_ref().map(|(compute, indices, bytes)| (*compute, indices, *bytes));
+                let record = MeshRecord::Batched {
+                    commands: &commands, offset: at, records, signatures, count_offset, layout: &batch, inline,
+                };
+                let reuse = [i != 0, i + records < max];
+                if !self.draw_mesh_record(list, p, &buffer, record, groups, batch.slice_bytes, reuse) {
+                    return false;
+                }
+            }
+            static FIRST_BATCH: std::sync::Once = std::sync::Once::new();
+            FIRST_BATCH.call_once(|| tracing::info!(max, batch_size = batch.size, counted = count.is_some(),
+                "Pascal mesh: recorded batched indirect draws"));
+            return true;
+        }
+        for i in 0..max {
+            let offset = offset + u64::from(i) * u64::from(crate::indirect::MESH_RECORD_BYTES);
+            if max == 1 && let Some(split) = &mesh.split {
+                let split_draw = |state: &mut Self| {
+                    state.draw_split_mesh(list, split, mesh.output.primitives, groups, Some((&commands, offset, &dispatch)))
+                };
+                if crate::mesh_ab::wants(&mesh.source.hash) {
+                    if let Some(ran) = self.measure_mesh_pair(list, p, split_draw, |state| {
+                        let record = MeshRecord::Indirect(&commands, offset, &dispatch, &draw);
+                        state.draw_mesh_record(list, p, &output, record, groups, 0, [false, false])
+                    }) {
+                        return ran;
+                    }
+                } else if split_draw(self) {
+                    return true;
+                }
+            }
+            let record = MeshRecord::Indirect(&commands, offset, &dispatch, &draw);
+            if !self.draw_mesh_record(list, p, &output, record, groups, 0, [i != 0, i + 1 < max]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn measure_mesh_pair(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        split: impl FnOnce(&mut Self) -> bool,
+        reference: impl FnOnce(&mut Self) -> bool,
+    ) -> Option<bool> {
+        let mesh = p.mesh_fallback.as_ref()?;
+        if mesh.preserves_primitive_ids || self.target_handles.len() != self.targets.len() {
+            return None;
+        }
+        let trial = crate::mesh_ab::Trial::start(list, &mesh.source.hash, &self.targets, self.depth, self.depth_state)?;
+        trial.save(list, 0);
+        trial.stamp(list, 0);
+        let markers = crate::pix::forward_enabled();
+        if markers { list.pix_begin_event("Pascal mesh A/B indexed"); }
+        let split_ran = split(self);
+        if markers { list.pix_end_event(); }
+        trial.stamp(list, 1);
+        if split_ran {
+            trial.save(list, 1);
+        }
+        trial.restore(list);
+        trial.stamp(list, 2);
+        if markers { list.pix_begin_event("Pascal mesh A/B reference"); }
+        let reference_ran = reference(self);
+        if markers { list.pix_end_event(); }
+        trial.stamp(list, 3);
+        if split_ran && reference_ran {
+            trial.save(list, 2);
+        }
+        trial.finish(list, split_ran && reference_ran);
+        Some(reference_ran)
+    }
+
+    fn draw_split_mesh(
+        &mut self,
+        list: &HostList,
+        split: &crate::pipeline::host::SplitMesh,
+        primitives: u32,
+        groups: u32,
+        indirect: Option<(&ID3D12Resource, u64, &ID3D12CommandSignature)>,
+    ) -> bool {
+        let Some(bytes) = primitives.checked_mul(groups).and_then(|n| n.checked_mul(12)) else { return false };
+        if bytes == 0 || bytes > 16 << 20 {
+            return false;
+        }
+        let draw = if indirect.is_some() {
+            let Some(signature) = host_signature(1, 20) else { return false };
+            Some(signature)
+        } else {
+            None
+        };
+        let Some(indices) = list.mesh_indices(u64::from(bytes)) else { return false };
+        // SAFETY: the list owns the scratch allocation through execution.
+        let address = unsafe { indices.GetGPUVirtualAddress() };
+        if !self.bind_from(list, &split.indices, true, false, Some((0, Some(address)))) {
+            return false;
+        }
+        let l = &list.list;
+        let transition = |from, to| crate::host::transition(&indices, from, to);
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let index = D3D12_RESOURCE_STATE_INDEX_BUFFER;
+        // SAFETY: the open list retains the index buffer, the compute PSO
+        // and any indirect arguments; the dispatch stays within the buffer.
+        unsafe {
+            l.ResourceBarrier(&[transition(common, uav)]);
+            if let Some((commands, offset, dispatch)) = indirect {
+                l.ExecuteIndirect(dispatch, 1, commands, offset, Some(commands), offset + crate::indirect::MESH_ACTIVE_COUNT);
+            } else {
+                l.Dispatch(groups, 1, 1);
+            }
+            l.ResourceBarrier(&[transition(uav, index)]);
+        }
+        let drawn = self.bind_from(list, &split.graphics, false, false, None);
+        if drawn {
+            self.targets_used(list);
+            // SAFETY: the pipeline and index buffer are live. The compute
+            // stage wrote every primitive slot as indices or a culled marker.
+            unsafe {
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: address,
+                    SizeInBytes: bytes,
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                }));
+                if let Some(((commands, offset, _), draw)) = indirect.zip(draw.as_ref()) {
+                    l.ExecuteIndirect(draw, 1, commands, offset + 12, Some(commands), offset + crate::indirect::MESH_ACTIVE_COUNT);
+                } else {
+                    l.DrawIndexedInstanced(bytes / 4, 1, 0, 0, 0);
+                }
+            }
+            self.input_index = None;
+            let was_set = self.topology_set;
+            self.set_topology(list, self.topology);
+            self.topology_set = was_set;
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| tracing::info!("Pascal mesh: recorded index-only compute and vertex recomputation"));
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: successors on this list may reuse the scratch buffer.
+        unsafe { l.ResourceBarrier(&[transition(index, common)]) };
+        drawn
+    }
+
+    fn mesh_window_arguments(
+        &mut self,
+        list: &HostList,
+        source: &std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        remaining: u64,
+        stride: u32,
+        limits: [u32; 3],
+    ) -> Option<(ID3D12Resource, u64)> {
+        let refresh = list.refresh_key();
+        let epoch = list.indirect_epoch();
+        let windows = &mut self.mesh_windows;
+        windows.retain(|w| w.refresh == refresh && w.epoch == epoch);
+        let previous = windows.iter().position(|w| {
+            w.source.as_ptr() == std::sync::Arc::as_ptr(source) && w.limits == limits
+        }).map(|i| windows.remove(i));
+        if windows.len() == MESH_WINDOW_STREAMS {
+            windows.remove(0);
+        }
+        let mut window = MeshArgumentWindow {
+            refresh, epoch, source: std::sync::Arc::downgrade(source), limits,
+            last: address, step: 0, queued: None,
+        };
+        let mut repeated_stride = false;
+        if let Some(previous) = previous {
+            let distance = address.checked_sub(previous.last);
+            if let Some((commands, offset, left)) = previous.queued
+                && let Some(passed) = distance.and_then(|distance| mesh_window_jump(distance, previous.step, left))
+            {
+                let at = offset + u64::from(passed) * u64::from(crate::indirect::MESH_RECORD_BYTES);
+                let remaining = left - passed - 1;
+                window.step = previous.step;
+                if remaining > 0 {
+                    window.queued = Some((commands.clone(), at + u64::from(crate::indirect::MESH_RECORD_BYTES), remaining));
+                }
+                if crate::cardzones::times() {
+                    MESH_WINDOW_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                    MESH_WINDOW_COUNTS[3].fetch_add(u64::from(passed), Ordering::Relaxed);
+                }
+                windows.push(window);
+                return Some((commands, at));
+            }
+            let step = distance.and_then(|d| u32::try_from(d).ok())
+                .filter(|&d| (12..=256).contains(&d) && d.is_multiple_of(4));
+            if let Some(step) = step {
+                window.step = step;
+                repeated_stride = step == previous.step;
+            }
+        }
+        let [groups, vertices, threads] = limits;
+        if repeated_stride {
+            let capacity = remaining.min(source.left(address));
+            let records = (capacity / u64::from(window.step)).min(MESH_WINDOW_RECORDS) as u32;
+            if records > 1 {
+                let bytes = u64::from(records) * u64::from(window.step);
+                source.refresh(list, address, bytes, Ask::sized(Who::Indirect, bytes));
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                if let Some((commands, offset)) = crate::indirect::mesh_arguments(
+                    list, (&source.buffer, source.offset(address)), None,
+                    [window.step, records, groups, vertices, threads], None, true,
+                ) {
+                    if crate::cardzones::times() {
+                        MESH_WINDOW_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    window.queued = Some((commands.clone(), offset + u64::from(crate::indirect::MESH_RECORD_BYTES), records - 1));
+                    windows.push(window);
+                    static FIRST_WINDOW: std::sync::Once = std::sync::Once::new();
+                    FIRST_WINDOW.call_once(|| tracing::info!(
+                        records, step = bytes / u64::from(records),
+                        "Pascal mesh: consecutive single-record arguments prepared together"
+                    ));
+                    return Some((commands, offset));
+                }
+            }
+        }
+        windows.push(window);
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let arguments = crate::indirect::mesh_arguments(
+            list, (&source.buffer, source.offset(address)), None, [stride, 1, groups, vertices, threads], None, false,
+        );
+        if arguments.is_some() && crate::cardzones::times() {
+            MESH_WINDOW_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        }
+        arguments
+    }
+
+    fn draw_mesh_record(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        buffer: &ID3D12Resource,
+        record: MeshRecord<'_>,
+        max_groups: u32,
+        slice_bytes: u32,
+        [reuse_previous, reuse_next]: [bool; 2],
+    ) -> bool {
+        let mesh = p.mesh_fallback.as_ref().expect("compute mesh");
+        let l = &list.list;
+        use crate::indirect::{MeshIndexSource, MESH_ACTIVE_COUNT};
+        let (records, direct_groups, args, indexed_count) = match record {
+            MeshRecord::Groups(groups) => (1, groups, None, None),
+            MeshRecord::Indirect(commands, offset, dispatch, _) => (1, 0, Some(MeshIndexSource {
+                buffer: commands, offset, stride: crate::indirect::MESH_RECORD_BYTES, compact_dispatch: Some(dispatch),
+            }), Some((commands, offset + MESH_ACTIVE_COUNT))),
+            MeshRecord::Batched { commands, offset, records, layout, count_offset, .. } => {
+                (records, 0, Some(MeshIndexSource {
+                    // The non-inline batch record starts with an eight-byte
+                    // root UAV; the compactor reads Dispatch.X after it.
+                    buffer: commands, offset: offset + 8, stride: layout.record_bytes(), compact_dispatch: None,
+                }), count_offset.map(|at| (commands, at)))
+            }
+        };
+        let primitives = max_groups.saturating_mul(mesh.output.primitives);
+        let inline_separate = (!matches!(record, MeshRecord::Batched { .. })
+            && !mesh.preserves_primitive_ids && primitives >= 128 && indexed_mesh_enabled())
+            .then(|| {
+                let bytes = primitives.checked_mul(12)?;
+                if bytes > 16 << 20 { return None; }
+                let signature = host_signature(1, 20)?;
+                let compute = mesh.inline_pipeline.get_or_init(|| mesh.source.make_inline_mesh()).as_ref()?;
+                let buffer = list.mesh_indices(u64::from(bytes))?;
+                Some((compute, buffer, bytes, signature))
+            }).flatten();
+        let inline = match record {
+            MeshRecord::Batched { inline, .. } => inline,
+            _ => inline_separate.as_ref().map(|(compute, buffer, bytes, _)| (*compute, buffer, *bytes)),
+        };
+        let reuse_inline_indices = matches!(record, MeshRecord::Batched { inline: Some(_), .. });
+        let indexed = (inline.is_none() && primitives >= 128)
+            .then(|| {
+                let signature = mesh.indexed_signature.get_or_init(|| mesh_indexed_signature(p)).as_ref()?;
+                let indices = crate::indirect::MeshIndices::new(list, mesh.output, max_groups, records)?;
+                Some((signature, indices))
+            }).flatten();
+        // SAFETY: a live buffer owned by this list.
+        let address = unsafe { buffer.GetGPUVirtualAddress() };
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let index = D3D12_RESOURCE_STATE_INDEX_BUFFER;
+        let transition = |from, to| crate::host::transition(buffer, from, to);
+        let compute = inline.as_ref().map_or(mesh.compute.as_ref(), |(compute, ..)| *compute);
+        // SAFETY: the command list holds the indexed scratch through completion.
+        let index_address = inline.as_ref().map(|(_, buffer, ..)| unsafe { buffer.GetGPUVirtualAddress() });
+        if !self.bind_from(list, compute, true, false, Some((address, index_address))) {
+            if reuse_previous {
+                // SAFETY: the previous record left geometry in shader-read state.
+                unsafe {
+                    if let Some((_, indices, _)) = inline.filter(|_| reuse_inline_indices) {
+                        l.ResourceBarrier(&[transition(srv, common), crate::host::transition(indices, index, common)]);
+                    } else {
+                        l.ResourceBarrier(&[transition(srv, common)]);
+                    }
+                };
+            }
+            return false;
+        }
+        // SAFETY: the open list retains the output and the two pipelines. The
+        // barrier orders all compute exports before the vertex shader reads them.
+        unsafe {
+            let geometry_write = transition(if reuse_previous { srv } else { common }, uav);
+            if let Some((_, indices, ..)) = &inline {
+                let before = if reuse_inline_indices && reuse_previous { index } else { common };
+                l.ResourceBarrier(&[geometry_write, crate::host::transition(indices, before, uav)]);
+            } else {
+                l.ResourceBarrier(&[geometry_write]);
+            }
+            match record {
+                MeshRecord::Groups(groups) => l.Dispatch(groups, 1, 1),
+                MeshRecord::Indirect(commands, at, dispatch, _) => {
+                    l.ExecuteIndirect(dispatch, 1, commands, at, Some(commands), at + MESH_ACTIVE_COUNT)
+                }
+                MeshRecord::Batched { commands, offset, records, signatures, count_offset, .. } => {
+                    l.ExecuteIndirect(&signatures[0], records, commands, offset,
+                        count_offset.map(|_| commands), count_offset.unwrap_or(0))
+                }
+            }
+            if let Some((_, indices, ..)) = &inline {
+                l.ResourceBarrier(&[transition(uav, srv), crate::host::transition(indices, uav, index)]);
+            } else if let Some((_, indices)) = &indexed {
+                l.ResourceBarrier(&[transition(uav, srv), crate::host::transition(&indices.buffer, common, uav)]);
+            } else {
+                l.ResourceBarrier(&[transition(uav, srv)]);
+            }
+        }
+        if matches!(record, MeshRecord::Batched { .. }) {
+            self.host_roots[1] = 0;
+        }
+        let index_read = D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        if let Some((_, indices)) = &indexed {
+            indices.record(list, buffer, mesh.output, slice_bytes, direct_groups, args);
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            // SAFETY: all three dispatches have finished writing the index
+            // and argument regions before either is fetched for graphics.
+            unsafe { l.ResourceBarrier(&[crate::host::transition(&indices.buffer, uav, index_read)]) };
+        }
+        let drawn = self.bind_from(list, p, false, false, Some((address, None)));
+        if drawn {
+            self.targets_used(list);
+            // SAFETY: the graphics pass reads the geometry as a triangle list.
+            unsafe {
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                if let Some((_, indices, bytes)) = &inline {
+                    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+                    l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                        BufferLocation: indices.GetGPUVirtualAddress(),
+                        SizeInBytes: *bytes,
+                        Format: DXGI_FORMAT_R32_UINT,
+                    }));
+                    match record {
+                        MeshRecord::Groups(groups) => l.DrawIndexedInstanced(groups * mesh.output.primitives * 3, 1, 0, 0, 0),
+                        MeshRecord::Indirect(commands, at, ..) => {
+                            let (_, _, _, signature) = inline_separate.as_ref().expect("direct index export");
+                            l.ExecuteIndirect(signature, 1, commands, at + 12, Some(commands), at + MESH_ACTIVE_COUNT)
+                        }
+                        MeshRecord::Batched { commands, offset, records, signatures, count_offset, layout, .. } => {
+                            l.ExecuteIndirect(&signatures[1], records, commands, offset + layout.draw_offset(),
+                                count_offset.map(|_| commands), count_offset.unwrap_or(0));
+                        }
+                    }
+                    self.input_index = None;
+                    static FIRST_INLINE: std::sync::Once = std::sync::Once::new();
+                    FIRST_INLINE.call_once(|| tracing::info!("Pascal mesh: indexed draw from inline mesh exports recorded"));
+                } else if let Some((signature, indices)) = &indexed {
+                    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+                    l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                        BufferLocation: indices.buffer.GetGPUVirtualAddress(),
+                        SizeInBytes: indices.index_bytes,
+                        Format: DXGI_FORMAT_R32_UINT,
+                    }));
+                    let (counter, at) = indexed_count.map_or((None, 0), |(buffer, at)| (Some(buffer), at));
+                    l.ExecuteIndirect(*signature, records, &indices.buffer, u64::from(indices.draw_offset), counter, at);
+                    self.input_index = None;
+                    self.host_roots[0] = 0;
+                    static FIRST_INDEXED: std::sync::Once = std::sync::Once::new();
+                    FIRST_INDEXED.call_once(|| tracing::info!(records, "Pascal mesh: compact indexed draw recorded"));
+                } else {
+                    match record {
+                        MeshRecord::Groups(groups) => l.DrawInstanced(groups * mesh.output.primitives * 3, 1, 0, 0),
+                        MeshRecord::Indirect(commands, at, _, draw) => {
+                            l.ExecuteIndirect(draw, 1, commands, at + 12, Some(commands), at + MESH_ACTIVE_COUNT)
+                        }
+                        MeshRecord::Batched { commands, offset, records, signatures, count_offset, layout, .. } => l.ExecuteIndirect(
+                            &signatures[1], records, commands,
+                            offset + layout.draw_offset(),
+                            count_offset.map(|_| commands), count_offset.unwrap_or(0)
+                        ),
+                    }
+                }
+            }
+            if matches!(record, MeshRecord::Batched { .. }) {
+                self.host_roots[0] = 0;
+            }
+            let was_set = self.topology_set;
+            self.set_topology(list, self.topology);
+            self.topology_set = was_set;
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| tracing::info!("Pascal compute mesh draw recorded"));
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        // The next record of this call can transition SRV directly to UAV.
+        // Restore COMMON when leaving the loop, including a failed draw.
+        let restore_geometry = !drawn || !reuse_next;
+        // SAFETY: the list owns both buffers and has recorded all their reads.
+        unsafe {
+            let restore_indices = if let Some((_, indices, ..)) = &inline {
+                (!reuse_inline_indices || restore_geometry).then(|| crate::host::transition(indices, index, common))
+            } else {
+                indexed.as_ref().map(|(_, indices)| crate::host::transition(&indices.buffer, index_read, common))
+            };
+            if let Some(restore_indices) = restore_indices {
+                if restore_geometry {
+                    l.ResourceBarrier(&[transition(srv, common), restore_indices]);
+                } else {
+                    l.ResourceBarrier(&[restore_indices]);
+                }
+            } else if restore_geometry {
+                l.ResourceBarrier(&[transition(srv, common)]);
+            }
+        };
+        drawn
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -6410,6 +7084,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        self.mesh_windows.clear();
         if self.masked_out() {
             return;
         }
@@ -6718,6 +7393,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        self.mesh_windows.clear();
         if self.masked_out() {
             return;
         }
@@ -6778,44 +7454,47 @@ impl State {
 }
 
 impl State {
+    pub(crate) fn pipeline_shaders(&self) -> &'static [std::sync::Arc<crate::pipeline::Shader>] {
+        crate::pipeline::shaders(self.pipeline as This)
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
-    /// written them. False if it cannot run on the host.
+    /// written them. Returns the reason if it cannot run on the host.
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
-        arguments: u64,
+        (arguments, remaining): (u64, u64),
         count: Option<u64>,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return Err("pipeline was disabled");
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
+            return Err("console BVH builder pipeline");
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        if kind != MESH || max != 1 || count.is_some() {
+            self.mesh_windows.clear();
+        }
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
-            return true;
+            return Ok(());
         }
-        #[cfg(feature = "diagnostics")]
-        let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
-        #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return Err(crate::pipeline::unavailable(self.pipeline as This));
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -6841,33 +7520,43 @@ impl State {
             _ => false,
         };
         if !matches_kind {
-            why(&format!(
-                "pipeline mismatch (compute {}, mesh {}, topology {})",
-                p.compute, p.mesh, self.topology
-            ));
-            return false;
+            return Err("pipeline is incompatible with the indirect command or topology");
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
-            why("arguments outside title buffers");
-            return false;
+            return Err("arguments outside title buffers");
         };
         let counter = match count {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
                 None => {
-                    why("count outside title buffers");
-                    return false;
+                    return Err("count outside title buffers");
                 }
             },
             None => None,
         };
+        if kind == MESH && p.mesh_fallback.is_some() {
+            if max == 0 {
+                return Ok(());
+            }
+            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+            if let Some((count, address)) = &counter {
+                count.refresh(list, *address, 4, Ask::sized(Who::Indirect, 4));
+            }
+            let p = self.quad_pipeline(p);
+            let mesh = p.mesh_fallback.as_ref().expect("compute mesh");
+            let result = crate::mesh_ab::marked(list, &mesh.source.hash, || self.draw_mesh_indirect(
+                list, p, (&args, arguments, remaining),
+                counter.as_ref().map(|(copy, address)| (&copy.buffer, copy.offset(*address))), stride, max,
+            ));
+            self.queried(list, result);
+            return result.then_some(()).ok_or("compute mesh draw failed");
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()
         else {
-            why("no host signature");
-            return false;
+            return Err("host rejected the command signature");
         };
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
@@ -6909,8 +7598,7 @@ impl State {
                 Some((args.buffer.clone(), offset))
             };
             let Some((bounded, at)) = bounded else {
-                why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return false;
+                return Err("indirect argument clamp failed");
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -6939,8 +7627,7 @@ impl State {
             _ => false,
         };
         if !ran {
-            why("prepare failed");
-            return false;
+            return Err("resource or pipeline bind failed");
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -7002,7 +7689,7 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        true
+        Ok(())
     }
 }
 
@@ -7109,6 +7796,92 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     let signature = host_signature_made(kind, stride)?;
     MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
     Some(signature)
+}
+
+fn mesh_batch_signatures(p: &HostPipeline, compute: &HostPipeline, indexed: bool) -> Option<[ID3D12CommandSignature; 2]> {
+    let compute_views = &compute.stages.first()?.root_uavs;
+    let output = compute_views.iter()
+        .find(|&&(slot, _)| slot == larp_shader::emit::SLOT_MESH_OUTPUT)?.1;
+    let input = p.stages.first()?.root_srvs.iter().find(|&&(slot, _)| slot == 0)?.1;
+    let device = &crate::host::host()?.device;
+    let stride = if indexed { crate::indirect::BATCHED_INLINE_RECORD_BYTES } else { crate::indirect::BATCHED_MESH_RECORD_BYTES };
+    let make = |root: &ID3D12RootSignature, arguments: &[D3D12_INDIRECT_ARGUMENT_DESC]| {
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: stride,
+            NumArgumentDescs: arguments.len() as u32,
+            pArgumentDescs: arguments.as_ptr(),
+            NodeMask: 0,
+        };
+        let mut signature = None;
+        // SAFETY: the two argument descriptions and the matching root signature
+        // remain alive for the call.
+        unsafe { device.CreateCommandSignature(&desc, root, &mut signature) }
+            .inspect_err(|error| tracing::warn!(%error, "Pascal mesh: batch signature refused"))
+            .ok()?;
+        signature
+    };
+    let uav = |slot| D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+            UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 { RootParameterIndex: slot },
+        },
+    };
+    let mut dispatch = vec![uav(output)];
+    if indexed {
+        let indices = compute_views.iter().find(|&&(slot, _)| slot == larp_shader::emit::SLOT_MESH_INDICES)?.1;
+        // The argument record encodes geometry before indices. D3D12 requires
+        // the root parameters in an indirect signature to be in ascending order.
+        if indices <= output { return None; }
+        dispatch.push(uav(indices));
+    }
+    dispatch.push(D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() });
+    let draw = [D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: input },
+            },
+        }, D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: if indexed { D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED } else { D3D12_INDIRECT_ARGUMENT_TYPE_DRAW },
+            ..Default::default()
+        }];
+    Some([make(&compute.root, &dispatch)?, make(&p.root, &draw)?])
+}
+
+fn mesh_indexed_signature(p: &HostPipeline) -> Option<ID3D12CommandSignature> {
+    let mesh = p.mesh_fallback.as_ref()?;
+    if mesh.preserves_primitive_ids || !indexed_mesh_enabled() {
+        return None;
+    }
+    let input = p.stages.first()?.root_srvs.iter().find(|&&(slot, _)| slot == 0)?.1;
+    let args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: input },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+            ..Default::default()
+        },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: crate::indirect::INDEXED_MESH_RECORD_BYTES,
+        NumArgumentDescs: args.len() as u32,
+        pArgumentDescs: args.as_ptr(),
+        NodeMask: 0,
+    };
+    let device = &crate::host::host()?.device;
+    let mut signature = None;
+    // SAFETY: the matching root and both argument descriptions are live.
+    unsafe { device.CreateCommandSignature(&desc, &p.root, &mut signature) }
+        .inspect_err(|error| tracing::warn!(%error, "Pascal mesh: indexed signature refused")).ok()?;
+    signature
+}
+
+fn indexed_mesh_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_MESH_PADDED").is_none())
 }
 
 /// [`host_signature`], from the signatures every thread shares.

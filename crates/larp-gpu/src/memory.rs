@@ -304,18 +304,21 @@ impl Memory {
             return Err("not the title's memory");
         }
         // A piece's address is no memory of the process's (`crate::pieces`).
-        if !crate::pieces::holds(start, PAGE) && !crate::texture::committed(start as *const u8, PAGE as usize) {
+        // A taken range can have no readable CPU backing. Let the shadow
+        // lookup find its GPU copy without probing the guest bytes.
+        if !crate::pieces::holds(start, PAGE)
+            && !crate::regions::touches_taken(start as usize, PAGE as usize)
+            && !crate::texture::committed(start as *const u8, PAGE as usize)
+        {
             self.refused.insert(page);
             return Err("not the title's memory");
         }
-        // The copy a root view at that address would get; a buffer that
-        // ends inside the page is passed over for what holds all of it.
-        let whole = |s: &Arc<Shadow>| s.offset_in(start).is_some_and(|_| s.left(start) >= PAGE);
-        let Some(shadow) = crate::shadow::find(start, 1)
-            .filter(whole)
-            .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
+        // Resolve the complete page in one lookup. A lengthless lookup
+        // could create a loose CPU window before seeing who owns the page.
+        let Some(shadow) = crate::shadow::find_memory_page(start, PAGE)
+            .filter(|s| s.offset_in(start).is_some_and(|_| s.left(start) >= PAGE))
         else {
-            return Err("no copy holds the page");
+            return Err("no single copy holds the page");
         };
         // SAFETY: a live buffer.
         let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
@@ -526,19 +529,24 @@ impl Memory {
                 unsafe { at.write_volatile(0) };
             }
         }
-        if !pages.is_empty() {
-            // Each is an access that read 0 or was dropped.
-            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
-                tracing::warn!(
-                    pages = pages.len(),
-                    first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
-                    "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
-                );
-            }
-        }
+        pages.sort_unstable();
+        pages.dedup();
         for page in pages {
-            let _ = self.map(u64::from(page) * PAGE);
+            let address = u64::from(page) * PAGE;
+            let result = self.map(address);
+            static SAID: Mutex<std::collections::BTreeSet<(u32, &'static str)>> = Mutex::new(std::collections::BTreeSet::new());
+            if let Err(reason) = result {
+                let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+                if said.len() >= 50 || !said.insert((page, reason)) {
+                    continue;
+                }
+                tracing::warn!(
+                    address = format_args!("{address:#x}"), reason,
+                    "title memory by address: could not map a page accessed by a shader"
+                );
+            } else {
+                tracing::trace!(address = format_args!("{address:#x}"), "title memory by address: mapped after a shader access");
+            }
         }
     }
 

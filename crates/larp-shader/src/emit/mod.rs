@@ -110,11 +110,20 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+mod mesh_compute;
+
+/// Root UAV used solely for the translated mesh stage’s geometry output.
+pub const SLOT_MESH_OUTPUT: u8 = 247;
+/// Root UAV for the index buffer written directly by the mesh compute stage.
+pub const SLOT_MESH_INDICES: u8 = 246;
+pub(crate) const MESH_VERTEX_TAG: u32 = 1 << 28;
+pub(crate) const MESH_CULLED_VERTEX: u32 = 1 << 29;
 mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
 mod threading;
+pub mod triangle;
 pub mod validator;
 mod wave;
 
@@ -127,7 +136,7 @@ pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wav
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, VIEW_REMAP_BASE, VIEW_REMAP_COUNT, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -324,16 +333,141 @@ pub struct UserData {
     pub dword: u32,
 }
 
-/// Translates the vertex, pixel, compute or mesh program of a console
-/// shader container.
+/// Layout of one mesh group in the raw output UAV (`u247, space1`).
+/// Packed triangle indices come first, then vertex records, then primitive
+/// records. Signature elements occupy their declared number of dwords.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshOutput {
+    pub threads: u32,
+    pub vertices: u32,
+    pub primitives: u32,
+    pub vertex_dwords: u32,
+    pub primitive_dwords: u32,
+    indexed: bool,
+}
+
+impl MeshOutput {
+    pub fn group_dwords(self) -> u32 {
+        self.primitives
+            + self.vertices * self.vertex_dwords
+            + self.primitives * self.primitive_dwords
+    }
+}
+
+/// Translates a mesh program to SM 6.6 compute and describes the geometry
+/// it writes. The caller binds the output UAV and reserves one record per X group.
+pub fn translate_mesh_compute(container: &[u8], indexed: bool) -> Result<(HostShader, MeshOutput), ShaderError> {
+    let c = Container::parse(container)?;
+    translate_mesh_compute_with(&c, indexed, None)
+}
+
+/// A Pascal compute stage that writes only an index buffer and a vertex
+/// stage that evaluates the original mesh program's per-vertex expressions.
+pub fn translate_split_mesh(container: &[u8]) -> Result<(HostShader, HostShader, MeshOutput), ShaderError> {
+    let c = Container::parse(container)?;
+    let native = translated_program(&c)?;
+    let outputs = mesh_vertex_outputs(&c)?;
+    let mut p = crate::spill::build(&native)?;
+    mesh_compute::simplify_relative_reads(&mut p);
+    let st = structure::structure(&p)?;
+    let io = io::raise(&p, &native)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let vertex_sites = mesh_compute::vertex_sites(&p, &io, &st, &res)?;
+    let (vertex, _, _) = emit_program_mode(&c, &native, &p, &st, &io, &res,
+        Some((true, Some(outputs.clone()), lower::MeshSplit::Vertex(&vertex_sites))))?;
+    let (indices, _, output) = emit_program_mode(&c, &native, &p, &st, &io, &res,
+        Some((true, Some(outputs), lower::MeshSplit::Indices)))?;
+    Ok((indices, vertex, output.expect("split indices describe their group")))
+}
+
+fn translate_mesh_compute_with(
+    c: &Container,
+    indexed: bool,
+    outputs: Option<Vec<container::SigElement>>,
+) -> Result<(HostShader, MeshOutput), ShaderError> {
+    let native = translated_program(c)?;
+    let mut p = crate::spill::build(&native)?;
+    mesh_compute::simplify_relative_reads(&mut p);
+    let st = structure::structure(&p)?;
+    let io = io::raise(&p, &native)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let (shader, _, output) = emit_program_mode(c, &native, &p, &st, &io, &res, Some((indexed, outputs, lower::MeshSplit::None)))?;
+    Ok((shader, output.expect("requested mesh output")))
+}
+
+/// Generates a position-free vertex shader pulling the compute output from
+/// `t0, space1`. Draw `groups * output.primitives * 3` vertices as a triangle list.
+pub fn mesh_compute_vertex(
+    container: &[u8],
+    output: MeshOutput,
+) -> Result<HostShader, ShaderError> {
+    let container = Container::parse(container)?;
+    mesh_compute::vertex(mesh_vertex_outputs(&container)?, output)
+}
+
+fn mesh_vertex_outputs(container: &Container) -> Result<Vec<container::SigElement>, ShaderError> {
+    let outputs = container.part(FourCC::OSG1).ok_or(ShaderError::Malformed(
+        "mesh shader has no output signature",
+    ))?;
+    if let Some(primitives) = container.part(FourCC::PSG1)
+        && signature(primitives.data)?
+            .iter()
+            .any(|e| !matches!(e.kind, 10 | 30))
+    {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "per-primitive attributes in a compute mesh draw",
+        });
+    }
+    signature(outputs.data)
+}
+
+/// Builds an indexed fallback for one real mesh/pixel pair. Only entire
+/// generic output rows unreferenced by the pixel signature are removed.
+pub fn translate_linked_mesh(
+    mesh: &[u8],
+    pixel: &HostShader,
+) -> Result<(HostShader, HostShader, MeshOutput), ShaderError> {
+    let mesh = Container::parse(mesh)?;
+    let mut outputs = mesh_vertex_outputs(&mesh)?;
+    if pixel.stage != HwStage::Ps {
+        return Err(ShaderError::Malformed("mesh link requires a pixel shader"));
+    }
+    let pixel = Container::parse(&pixel.dxil)?;
+    let inputs = pixel.part(FourCC::ISG1).ok_or(ShaderError::Malformed(
+        "pixel shader has no input signature",
+    ))?;
+    let inputs = signature(inputs.data)?;
+    let mut live_rows = std::collections::BTreeSet::new();
+    for output in &outputs {
+        if output.kind != 0 || inputs.iter().any(|input| {
+            input.row == output.row
+                || (input.kind == 0 && input.index == output.index
+                    && input.name.eq_ignore_ascii_case(&output.name))
+        }) {
+            live_rows.extend(output.row);
+        }
+    }
+    outputs.retain(|e| e.kind != 0 || e.row.is_none_or(|row| live_rows.contains(&row)));
+    let (compute, output) = translate_mesh_compute_with(&mesh, true, Some(outputs.clone()))?;
+    let vertex = mesh_compute::vertex(outputs, output)?;
+    Ok((compute, vertex, output))
+}
+
+/// Translates the vertex, pixel, compute or mesh program of a console shader.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    translate_with_ray_queries(container, true)
+}
+
+/// Translates a shader, preserving its console traversal on hosts without inline DXR.
+pub fn translate_with_ray_queries(container: &[u8], ray_queries: bool) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
+    if ray_queries && let Some(q) = sites::substituted(&c, &native, &p) {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
@@ -969,6 +1103,18 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    emit_program_mode(c, native, p, st, io, res, None).map(|(shader, wave, _)| (shader, wave))
+}
+
+fn emit_program_mode(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    mesh_compute: Option<(bool, Option<Vec<container::SigElement>>, lower::MeshSplit<'_>)>,
+) -> Result<(HostShader, Option<u32>, Option<MeshOutput>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -977,7 +1123,12 @@ fn emit_program(
     };
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
-    let mut outputs = sig(FourCC::OSG1)?;
+    let (mesh_compute, linked_outputs, split) = mesh_compute.map_or((None, None, lower::MeshSplit::None),
+        |(indexed, outputs, split)| (Some(indexed), outputs, split));
+    let mut outputs = match linked_outputs {
+        Some(outputs) => outputs,
+        None => sig(FourCC::OSG1)?,
+    };
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read
     // also get the mode their barycentrics say.
@@ -1039,6 +1190,24 @@ fn emit_program(
         }
         _ => 0,
     };
+    let mesh_output = if let Some(indexed) = mesh_compute {
+        let crate::native::StageIo::Ms(ms) = &native.io else {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "mesh compute translation of a non-mesh program",
+            });
+        };
+        Some(MeshOutput {
+            threads: ms.threads,
+            vertices: ms.max_vertices,
+            primitives: ms.max_primitives,
+            vertex_dwords: mesh_compute::packed_dwords(&outputs),
+            primitive_dwords: mesh_compute::packed_dwords(&prims),
+            indexed,
+        })
+    } else {
+        None
+    };
     let parts = lower::Parts {
         native,
         p,
@@ -1050,10 +1219,19 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || match mesh_output {
+        Some(output) => lower::lower_with_mesh(&parts, Some(output), split),
+        None => lower::lower(&parts),
+    })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
-        stage: native.stage,
+        stage: if matches!(split, lower::MeshSplit::Vertex(_)) {
+            HwStage::Vs
+        } else if mesh_compute.is_some() {
+            HwStage::Cs
+        } else {
+            native.stage
+        },
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l
@@ -1079,7 +1257,7 @@ fn emit_program(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
     };
-    Ok((shader, wave_size))
+    Ok((shader, wave_size, mesh_output))
 }
 
 /// Per-element interpolation modes from a console container's `PSV0` part,

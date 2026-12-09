@@ -27,6 +27,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "ray_query_compat.hlsli"
 
 static bool _16615;
 static uint _16702;
@@ -38,8 +39,8 @@ struct BindlessCBV_1_1_1
 
 ByteAddressBuffer _39 : register(t252, space1);
 // The host top levels of the two structure views (a1b20bc47e3c9597.compute.views).
-RaytracingAccelerationStructure sceneP : register(t248, space1); // table slot 1 +0x60: sites 1 and 3
-RaytracingAccelerationStructure sceneQ : register(t249, space1); // table slot 1 +0x20: sites 2 and 4
+LARP_RAY_SCENE(sceneP, t248); // table slot 1 +0x60: sites 1 and 3
+LARP_RAY_SCENE(sceneQ, t249); // table slot 1 +0x20: sites 2 and 4
 Texture2D<float4> heap_tex2d_nu(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[NonUniformResourceIndex(i)]; return r; }
 
 // A table's constant view, by its dword of the table's list (t252): with the top bit set its constants lie in
@@ -174,7 +175,7 @@ bool candidate_commits(float _3595, uint _3656, uint _3759, uint _3838, float3 r
         precise float _3957 = _3947 + _3945;
         precise float _3958 = _3950 + _3952;
         // (console: the descriptor by s_load_dwordx8, 0x14E0; indexed per lane here)
-        float4 _3962 = heap_tex2d_nu(min(min(((asuint(asfloat(heap_srv_raw(_3870).Load<uint>(shifted(_3870, (min((_3862 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_55, float2(_3957, _3958), 0.0f);
+        float4 _3962 = heap_tex2d_nu(min(title_view_slot(((asuint(asfloat(heap_srv_raw(_3870).Load<uint>(shifted(_3870, (min((_3862 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), view_shifts), NULL_SLOT)).SampleLevel(_55, float2(_3957, _3958), 0.0f);
         uint _3965 = asuint(_3962.x);
         uint _3969 = _3965 & 2147483647u;
         uint _3970 = _3969 - 939524096u;
@@ -631,7 +632,7 @@ void comp_main()
                     if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                     {
                         uint rq_count = 0u;
-                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                        LARP_RAY_QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq;
                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                         rq.TraceRayInline(sceneP, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                         while (rq.Proceed())
@@ -791,7 +792,7 @@ void comp_main()
                             if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 uint rq_count = 0u;
-                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                LARP_RAY_QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                 rq.TraceRayInline(sceneQ, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                                 while (rq.Proceed())
@@ -1216,7 +1217,7 @@ void comp_main()
                                     if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
                                         uint rq_count = 0u;
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                        LARP_RAY_QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                         rq.TraceRayInline(sceneP, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                                         while (rq.Proceed())
@@ -1373,7 +1374,7 @@ void comp_main()
                                             if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
                                                 uint rq_count = 0u;
-                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                LARP_RAY_QUERY(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq;
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                 rq.TraceRayInline(sceneQ, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                                                 while (rq.Proceed())

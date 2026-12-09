@@ -25,6 +25,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod pix;
+pub use pix::load as load_pix_capture;
 mod made;
 mod heaps;
 mod sparse;
@@ -89,6 +90,7 @@ pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
 mod indirect;
+mod mesh_ab;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

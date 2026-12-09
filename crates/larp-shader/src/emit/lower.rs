@@ -112,6 +112,17 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    lower_with_mesh(parts, None, MeshSplit::None)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MeshSplit<'a> {
+    None,
+    Indices,
+    Vertex(&'a HashSet<Site>),
+}
+
+pub(super) fn lower_with_mesh(parts: &Parts, mesh: Option<super::MeshOutput>, split: MeshSplit<'_>) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
@@ -119,7 +130,7 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
+        match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run(mesh, split) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -573,6 +584,13 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    mesh_output: Option<(super::MeshOutput, V, V)>,
+    mesh_indices: Option<(V, V, V)>,
+    mesh_vertex_group: Option<V>,
+    mesh_indices_only: bool,
+    mesh_uniform_reads: HashSet<Site>,
+    /// The last guarded primitive export for this lane, until the shader exits.
+    mesh_primitive: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
@@ -1546,6 +1564,15 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
         }
     }
     out
+}
+
+pub(super) fn mesh_uniform_reads(p: &Program, st: &Structured, res: &Resources) -> HashSet<Site> {
+    let Some(all) = all_lane_blocks(st) else { return HashSet::new() };
+    let mut reads = scalar_made(p, st, &all, &res.waterfall.reads).reads;
+    // At an unmasked read the executing vertex already holds the expression
+    // scalar_made proved uniform. No original-wave ballot is needed.
+    reads.retain(|&(b, i)| st.guards[b][i].is_none());
+    reads
 }
 
 /// What a register value holds, for [`wave_local`].
@@ -3139,6 +3166,16 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            mesh_output: None,
+            mesh_indices: None,
+            mesh_vertex_group: None,
+            mesh_indices_only: false,
+            mesh_uniform_reads: if x.native.stage == HwStage::Ms {
+                mesh_uniform_reads(p, x.st, x.res)
+            } else {
+                HashSet::new()
+            },
+            mesh_primitive: None,
             no_barrier,
             half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
@@ -3759,10 +3796,12 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
-    fn run(mut self) -> Result<Lowered, Stop> {
+    fn run(mut self, mesh_output: Option<super::MeshOutput>, split: MeshSplit<'_>) -> Result<Lowered, Stop> {
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         let p = self.x.p;
+        let vertex = match split { MeshSplit::Vertex(sites) => Some(sites), _ => None };
+        self.mesh_indices_only = matches!(split, MeshSplit::Indices);
         self.halves_only = self.places_read_as_halves();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
@@ -3804,6 +3843,13 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        if vertex.is_some() {
+            if !self.left.is_empty() {
+                return Err(unsupported(0, "split mesh: wave-dependent lowering"));
+            }
+            self.sections.clear();
+            self.mesh_vertex_inputs();
+        }
         self.inputs()?;
         if self.s.pixel && QUAD_MASK.get() {
             let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
@@ -3812,12 +3858,55 @@ impl<'a> Lower<'a> {
             self.s.kill_by_quad_mask(entry, position, mask);
         }
         if let Some(mesh) = self.s.mesh {
-            self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
+            if let Some(output) = mesh_output.filter(|_| vertex.is_none()) {
+                let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+                    return Err(unsupported(0, "a compute mesh group id"));
+                };
+                let (handle, base) = if self.mesh_indices_only {
+                    (self.s.m.i32(0), self.s.m.i32(0))
+                } else {
+                    let handle = self.s.root_uav_handle(super::SLOT_MESH_OUTPUT);
+                    let stride = self.s.m.i32(output.group_dwords() * 4);
+                    (handle, self.s.m.bin(self.s.entry, Bin::Mul, group, stride))
+                };
+                self.mesh_output = Some((output, handle, base));
+                if p.blocks[order[0]].preds.is_empty() {
+                    self.mesh_primitive = Some(self.s.m.i32(0));
+                }
+                if output.indexed {
+                    let indices = self.s.root_uav_handle(super::SLOT_MESH_INDICES);
+                    let stride = self.s.m.i32(output.primitives * 12);
+                    let index_base = self.s.m.bin(self.s.entry, Bin::Mul, group, stride);
+                    // D3D12 indices carry the dword address relative to this
+                    // scratch slice, so the vertex shader needn't divide it.
+                    let vertex_base = if self.mesh_indices_only {
+                        let shift = self.s.m.i32(super::mesh_compute::SPLIT_INDEX_SHIFT);
+                        self.s.m.bin(self.s.entry, Bin::Shl, group, shift)
+                    } else {
+                        let group_dwords = self.s.m.i32(output.group_dwords());
+                        let vertex_base = self.s.m.bin(self.s.entry, Bin::Mul, group, group_dwords);
+                        let first = self.s.m.i32(output.primitives);
+                        let vertex_base = self.s.m.bin(self.s.entry, Bin::Add, vertex_base, first);
+                        let tag = self.s.m.i32(super::MESH_VERTEX_TAG);
+                        self.s.m.bin(self.s.entry, Bin::Or, vertex_base, tag)
+                    };
+                    self.mesh_indices = Some((indices, index_base, vertex_base));
+                }
+            }
+            if vertex.is_none() {
+                self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
+            }
             self.block[order[0]] = Some(self.cur);
         }
+        let mut primitive_edges = self.mesh_primitive.map(|_| vec![(None, None); p.blocks.len()]);
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            if let Some(edges) = &mut primitive_edges && b != order[0] {
+                let phi = self.s.m.phi(self.cur, self.s.t.i32);
+                self.mesh_primitive = Some(phi);
+                edges[b].0 = Some(phi);
+            }
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -3864,6 +3953,11 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                if vertex.is_some_and(|sites| !sites.contains(&(b, i))) {
+                    self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
+                    i += 1;
+                    continue;
+                }
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
@@ -3887,7 +3981,21 @@ impl<'a> Lower<'a> {
                 }
             }
             self.tail[b] = Some(self.cur);
+            if let Some(edges) = &mut primitive_edges {
+                edges[b].1 = self.mesh_primitive;
+            }
             self.exit(b)?;
+        }
+        if let Some(edges) = primitive_edges {
+            for (b, (phi, _)) in edges.iter().enumerate() {
+                let Some(phi) = *phi else { continue };
+                let incoming = p.blocks[b].preds.iter().filter_map(|&q| {
+                    let tail = self.tail[q]?;
+                    let incoming = self.edges.get(&(q, b)).copied().unwrap_or(tail);
+                    Some((edges[q].1.expect("reachable mesh block"), incoming))
+                }).collect();
+                self.s.m.set_phi(phi, incoming);
+            }
         }
         if self.split_join_needed.get() {
             return Err(unsupported(0, LANE_MASK));
@@ -3913,6 +4021,23 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        if self.x.native.stage == HwStage::Ps && super::triangle::enabled() {
+            super::triangle::compact(&mut self.s.inputs).map_err(|why| unsupported(0, why))?;
+        }
+        if vertex.is_some() {
+            if self.s.flags & flags::WAVE_OPS != 0 {
+                return Err(unsupported(0, "split mesh: the emitted vertex shader still depends on host waves"));
+            }
+            self.s.mesh = None;
+            self.s.threads = None;
+            self.s.lds_dwords = 0;
+            self.s.prims.clear();
+        } else if mesh_output.is_some() {
+            self.s.mesh = None;
+            self.s.inputs.clear();
+            self.s.outputs.clear();
+            self.s.prims.clear();
+        }
         #[cfg(all(test, windows))]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
@@ -4021,8 +4146,12 @@ impl<'a> Lower<'a> {
             }
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
-                let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
-                    unreachable!()
+                let g = match self.mesh_vertex_group {
+                    Some(group) => group,
+                    None => match self.compute_id("groupId.i32", 94, 0) {
+                        Val::I32(group) => group,
+                        _ => unreachable!(),
+                    },
                 };
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
@@ -4229,6 +4358,12 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if super::triangle::enabled() {
+            return match super::triangle::weights(&mut self.s.inputs, mode) {
+                Ok(id) => self.load_any_input(id, index),
+                Err(why) => Val::Missing(why),
+            };
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -6590,7 +6725,7 @@ impl<'a> Lower<'a> {
         let fits = |m: super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
-        if !fits(mesh) {
+        if self.mesh_output.is_none() && !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
             // shortcut: outputs past the cap even at the lane count are
@@ -6604,8 +6739,9 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if self.mesh_output.is_none() {
+            self.s.op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -6614,7 +6750,9 @@ impl<'a> Lower<'a> {
         // and one never written has whatever indices its memory held: long
         // triangles over the whole target, each pixel of them shaded.
         let passes = mesh.max_primitives.div_ceil(threads.max(1));
-        for pass in 0..passes {
+        // A lane on the deferred path writes its own index record on exit.
+        // A bigger output can still contain slots beyond the last lane.
+        for pass in u32::from(self.mesh_primitive.is_some())..passes {
             let index = if pass == 0 {
                 flat
             } else {
@@ -6624,14 +6762,14 @@ impl<'a> Lower<'a> {
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
+            if self.mesh_indices.is_some() {
+                let culled = self.s.m.i32(super::MESH_CULLED_VERTEX);
+                self.write_mesh_indices(index, [culled; 3]);
+            } else if self.mesh_output.is_some() {
+                self.write_mesh_output(index, 0, 1, 0, &[z]);
+            } else {
+                self.s.op(self.cur, "emitIndices", Attr::NoUnwind, void, 169, &[index, z, z, z]);
+            }
             self.end_guarded(at, &[]);
         }
         Ok(())
@@ -6654,6 +6792,40 @@ impl<'a> Lower<'a> {
         );
         self.flat = Some(f);
         f
+    }
+
+    fn mesh_vertex_inputs(&mut self) {
+        use super::mesh_compute::SPLIT_INDEX_SHIFT;
+        self.s.inputs.clear();
+        let Val::I32(index) = self.input(Input::VertexId) else { unreachable!() };
+        let entry = self.s.entry;
+        let shift = self.s.m.i32(SPLIT_INDEX_SHIFT);
+        let lane_mask = self.s.m.i32((1 << SPLIT_INDEX_SHIFT) - 1);
+        self.flat = Some(self.s.m.bin(entry, Bin::And, index, lane_mask));
+        self.mesh_vertex_group = Some(self.s.m.bin(entry, Bin::LShr, index, shift));
+        let marker = self.s.m.i32(super::MESH_CULLED_VERTEX);
+        let hidden = self.s.m.cmp(entry, pred::EQ, index, marker);
+        let fallback = self.s.m.new_block();
+        let active = self.s.m.new_block();
+        self.s.m.terminate(entry, Term::CondBr(hidden, fallback, active));
+        for id in 0..self.s.outputs.len() {
+            let out = &mut self.s.outputs[id];
+            let (kind, comp, cols) = (out.kind, out.comp, out.cols);
+            out.usage = (1 << cols) - 1;
+            let id = self.s.m.i32(id as u32);
+            let row = self.s.m.i32(0);
+            for col in 0..cols {
+                let channel = self.s.m.i8(col);
+                let (op, value) = match (kind, comp) {
+                    (3, 9) => ("storeOutput.f32", self.s.m.f32(if col == 3 { 1.0f32.to_bits() } else { 2.0f32.to_bits() })),
+                    (_, 9) => ("storeOutput.f32", self.s.m.f32(0)),
+                    _ => ("storeOutput.i32", self.s.m.i32(0)),
+                };
+                self.s.op(fallback, op, Attr::NoUnwind, self.s.t.void, 5, &[id, row, channel, value]);
+            }
+        }
+        self.s.m.terminate(fallback, Term::Ret);
+        self.cur = active;
     }
 
     /// The console wave size.
@@ -10293,9 +10465,9 @@ impl<'a> Lower<'a> {
     /// parameter of type `root` points at, in the current block: `addr`
     /// over the descriptor size. A view table's descriptor is the slot in
     /// dword `addr / 32` of the stage's lists
-    /// ([`super::shader::SLOT_TABLES`]), and an index the program computes
-    /// into the view heap stops at the end of the title's slots
-    /// ([`super::shader::view_title_limit`], a null slot).
+    /// ([`super::shader::SLOT_TABLES`]). A computed view-heap index names a
+    /// direct slot or a mapped high slot, with missing entries using the
+    /// null slot at `view_title_limit`.
     fn heap_slot(&mut self, root: RootType, addr: V, sampler: bool) -> V {
         let c = self.cur;
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
@@ -10325,6 +10497,9 @@ impl<'a> Lower<'a> {
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
+                limit if super::shader::view_heap_limit() + 1 == super::shader::VIEW_REMAP_BASE => {
+                    self.remap_view_slot(index, limit)
+                },
                 limit => {
                     // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
                     let end = self.s.m.i32(limit);
@@ -10333,6 +10508,34 @@ impl<'a> Lower<'a> {
             },
             _ => index,
         }
+    }
+
+    fn remap_view_slot(&mut self, index: V, limit: u32) -> V {
+        use super::shader::{SLOT_SHIFTS, VIEW_REMAP_BASE, VIEW_REMAP_COUNT};
+        let c = self.cur;
+        let end = self.s.m.i32(limit);
+        let zero = self.s.m.i32(0);
+        let offset = self.s.m.bin(c, Bin::Sub, index, end);
+        // Keep the last entry zero. The wrapping subtraction also sends
+        // low title indices there, which the final select leaves intact.
+        let last = self.s.m.i32(VIEW_REMAP_COUNT - 1);
+        let row = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[offset, last]);
+        let base = self.s.m.i32(VIEW_REMAP_BASE * 4);
+        let two = self.s.m.i32(2);
+        let bytes = self.s.m.bin(c, Bin::Shl, row, two);
+        let byte = self.s.m.bin(c, Bin::Add, base, bytes);
+        let h = self.s.root_srv_handle(SLOT_SHIFTS);
+        let unused = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let value = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139,
+            &[h, byte, unused, mask, align]);
+        let value = self.s.m.extract(c, value, 0);
+        let slot = self.as_int(value);
+        let missing = self.s.m.cmp(c, pred::EQ, slot, zero);
+        let mapped = self.s.m.select(c, missing, end, slot);
+        let direct = self.s.m.cmp(c, pred::IULT, index, end);
+        self.s.m.select(c, direct, index, mapped)
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -10679,14 +10882,20 @@ impl<'a> Lower<'a> {
                 };
                 let indexed_src = name != "v_movreld_b32";
                 let value = if indexed_src {
+                    let low_zeros = self.s.m.i32_low_zeros(m0).min(8);
+                    let step = 1u32 << low_zeros;
                     let mut regs = Vec::new();
                     for k in 0..=255u8.saturating_sub(sreg) {
                         let Some(x) = inst.read(Reg::V(sreg + k)) else {
                             break;
                         };
-                        regs.push(self.i32_of(x)?);
+                        if u32::from(k).is_multiple_of(step) {
+                            regs.push(self.i32_of(x)?);
+                        }
                     }
-                    self.indexed_read(c, m0, regs)
+                    let shift = self.s.m.i32(low_zeros);
+                    let index = self.s.m.bin(c, Bin::LShr, m0, shift);
+                    self.indexed_read(c, index, regs)
                 } else {
                     s(self, 0)?
                 };
@@ -11357,6 +11566,17 @@ impl<'a> Lower<'a> {
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
                 int(self, r)
+            }
+            "v_readfirstlane_b32"
+                if self.mesh_vertex_group.is_some() || self.mesh_uniform_reads.contains(&self.cur_site)
+                    || (self.s.mesh.is_some() && matches!(v.src.first(), Some(Operand::Vector { reg, .. })
+                        if inst.read(Reg::V(*reg)).is_some_and(|source| self.x.io.inputs.contains(&(source, Input::MeshGroup))))) =>
+            {
+                // Every lane already holds the group input or the value made
+                // from scalars. The split VS also only retains first-lane
+                // reads whose original-wave dependency was ruled out.
+                let a = s(self, 0)?;
+                int(self, a)
             }
             "v_readfirstlane_b32"
                 if inst
@@ -12256,6 +12476,9 @@ impl<'a> Lower<'a> {
         let s = |l: &mut Self, k| l.src(inst, k);
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);
         let m31 = |l: &mut Self, x: V| {
+            if let Some(x) = l.s.m.int_value(x) {
+                return l.s.m.i32(x as u32 & 31);
+            }
             let k31 = l.s.m.i32(31);
             l.s.m.bin(c, Bin::And, x, k31)
         };
@@ -13013,12 +13236,12 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -13031,7 +13254,18 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+        if super::triangle::enabled() {
+            let (id, col) = if k == 0 {
+                (id, col)
+            } else {
+                (super::triangle::corner(&mut self.s.inputs, id, col, k)?, 0)
+            };
+            return match self.load_any_input(id, col) {
+                Val::I32(v) => Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, v, self.s.t.f32)),
+                _ => Err("a triangle input"),
+            };
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -13056,11 +13290,11 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        Ok(if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
-        }
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
@@ -14599,6 +14833,9 @@ impl<'a> Lower<'a> {
         if e.compressed {
             return Err("a compressed export");
         }
+        if self.mesh_indices_only && e.target != Target::Primitive {
+            return Ok(());
+        }
         let guard = self.guard(b, i)?;
         let mesh = self.s.mesh.is_some();
         let c = self.cur;
@@ -14781,11 +15018,13 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let (name, opcode) = match (mesh, primitive) {
+        let mesh_stage = mesh && self.mesh_vertex_group.is_none();
+        let (name, opcode) = match (mesh_stage, primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let mut mesh_words = Vec::new();
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -14801,8 +15040,15 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
-            let el = &mut elements(self, primitive)[id];
+            let compute_mesh = self.mesh_output.is_some();
+            let outputs = elements(self, primitive);
+            let el = &mut outputs[id];
             el.usage |= 1 << col;
+            if compute_mesh {
+                let offset = super::mesh_compute::packed_dwords(&outputs[..id]);
+                mesh_words.push((offset + u32::from(col), x));
+                continue;
+            }
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -14820,7 +15066,7 @@ impl<'a> Lower<'a> {
                 self.s.m.i8(col),
                 x,
             ];
-            if mesh {
+            if mesh_stage {
                 args.push(self.mesh_thread());
             }
             let void = self.s.t.void;
@@ -14833,6 +15079,33 @@ impl<'a> Lower<'a> {
                 &args,
             );
         }
+        if let Some((output, _, _)) = self.mesh_output.filter(|_| !mesh_words.is_empty()) {
+            let (base, stride) = if primitive {
+                (
+                    output.primitives + output.vertices * output.vertex_dwords,
+                    output.primitive_dwords,
+                )
+            } else {
+                (output.primitives, output.vertex_dwords)
+            };
+            let lane = self.mesh_thread();
+            let mut words = mesh_words.as_slice();
+            // An export may omit channels or write multiple signature rows.
+            // Combine only consecutive writes, keeping holes and order intact.
+            while let Some((&(column, value), rest)) = words.split_first() {
+                let mut values = [value; 4];
+                let mut n = 1;
+                for &(next, value) in rest.iter().take(3) {
+                    if next != column + n as u32 {
+                        break;
+                    }
+                    values[n] = value;
+                    n += 1;
+                }
+                self.write_mesh_output(lane, base, stride, column, &values[..n]);
+                words = &words[n..];
+            }
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -14842,6 +15115,11 @@ impl<'a> Lower<'a> {
     fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
+        if let Some(previous) = self.mesh_primitive {
+            let packed = guard.map_or(x, |g| self.s.m.select(self.cur, g, x, previous));
+            self.mesh_primitive = Some(packed);
+            return Ok(());
+        }
         let flat = self.mesh_thread();
         let guard = if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
@@ -14881,6 +15159,25 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
+        if self.mesh_output.is_some() {
+            if let Some((_, _, vertex_base)) = self.mesh_indices {
+                let empty = self.s.m.cmp(c, pred::EQ, x, z);
+                let hidden = self.s.m.bin(c, Bin::Or, culled, empty);
+                let marker = self.s.m.i32(super::MESH_CULLED_VERTEX);
+                let stride = self.s.m.i32(self.mesh_index_vertex_stride());
+                let indices = indices.map(|index| {
+                    let index = self.s.m.bin(c, Bin::Mul, index, stride);
+                    let tagged = self.s.m.bin(c, Bin::Add, vertex_base, index);
+                    self.s.m.select(c, hidden, marker, tagged)
+                });
+                self.write_mesh_indices(flat, indices);
+            } else {
+                let packed = self.s.m.select(c, culled, z, x);
+                self.write_mesh_output(flat, 0, 1, 0, &[packed]);
+            }
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         let mut args = vec![flat];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
@@ -14890,6 +15187,88 @@ impl<'a> Lower<'a> {
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         self.end_guarded(at, &[]);
         Ok(())
+    }
+
+    /// Write one index record for the lane, including the culled sentinel
+    /// if the guest masked every export for it. The private output buffer is
+    /// read only after the dispatch completes.
+    fn finish_mesh_primitive(&mut self, packed: V) {
+        let (output, _, _) = self.mesh_output.expect("compute mesh output");
+        let lane = self.mesh_thread();
+        let limit = self.s.m.i32(output.primitives);
+        let guard = (output.threads > output.primitives).then(|| self.s.m.cmp(self.cur, pred::IULT, lane, limit));
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let mut hidden = self.s.m.cmp(c, pred::SLT, packed, zero);
+        let written = self.s.m.i32(output.vertices.min(output.threads));
+        let mask = self.s.m.i32(super::corner_index_mask());
+        let indices = [0, 10, 20].map(|shift| {
+            let shift = self.s.m.i32(shift);
+            let shifted = self.s.m.bin(c, Bin::LShr, packed, shift);
+            let index = self.s.m.bin(c, Bin::And, shifted, mask);
+            let past = self.s.m.cmp(c, pred::IUGE, index, written);
+            hidden = self.s.m.bin(c, Bin::Or, hidden, past);
+            index
+        });
+        if let Some((_, _, vertex_base)) = self.mesh_indices {
+            let empty = self.s.m.cmp(c, pred::EQ, packed, zero);
+            let hidden = self.s.m.bin(c, Bin::Or, hidden, empty);
+            let stride = self.s.m.i32(self.mesh_index_vertex_stride());
+            let marker = self.s.m.i32(super::MESH_CULLED_VERTEX);
+            let indices = indices.map(|index| {
+                let offset = self.s.m.bin(c, Bin::Mul, index, stride);
+                let index = self.s.m.bin(c, Bin::Add, vertex_base, offset);
+                self.s.m.select(c, hidden, marker, index)
+            });
+            self.write_mesh_indices(lane, indices);
+        } else {
+            let packed = self.s.m.select(c, hidden, zero, packed);
+            self.write_mesh_output(lane, 0, 1, 0, &[packed]);
+        }
+        self.end_guarded(at, &[]);
+    }
+
+    fn mesh_index_vertex_stride(&self) -> u32 {
+        if self.mesh_indices_only { 1 } else { self.mesh_output.expect("compute mesh output").0.vertex_dwords }
+    }
+
+    fn write_mesh_output(&mut self, lane: V, base: u32, stride: u32, column: u32, values: &[V]) {
+        let (_, handle, group) = self.mesh_output.expect("compute mesh output");
+        let c = self.cur;
+        let stride = self.s.m.i32(stride * 4);
+        let base = self.s.m.i32((base + column) * 4);
+        let lane = self.s.m.bin(c, Bin::Mul, lane, stride);
+        let offset = self.s.m.bin(c, Bin::Add, group, lane);
+        let offset = self.s.m.bin(c, Bin::Add, offset, base);
+        self.store_mesh_words(handle, offset, values);
+    }
+
+    fn write_mesh_indices(&mut self, primitive: V, indices: [V; 3]) {
+        let (handle, group_base, _) = self.mesh_indices.expect("inline mesh indices");
+        let stride = self.s.m.i32(12);
+        let primitive = self.s.m.bin(self.cur, Bin::Mul, primitive, stride);
+        let offset = self.s.m.bin(self.cur, Bin::Add, group_base, primitive);
+        self.store_mesh_words(handle, offset, &indices);
+    }
+
+    fn store_mesh_words(&mut self, handle: V, offset: V, values: &[V]) {
+        let c = self.cur;
+        let undef = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8((1 << values.len()) - 1);
+        let alignment = self.s.m.i32(4);
+        let mut words = [undef; 4];
+        words[..values.len()].copy_from_slice(values);
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            self.s.t.void,
+            140,
+            &[
+                handle, offset, undef, words[0], words[1], words[2], words[3], mask, alignment,
+            ],
+        );
     }
 
     /// The per-vertex arbitrary row no mesh output entry names but one
@@ -15049,6 +15428,9 @@ impl<'a> Lower<'a> {
                 Term::CondBr(cond, t, f)
             }
             LaneExit::End => {
+                if let Some(primitive) = self.mesh_primitive {
+                    self.finish_mesh_primitive(primitive);
+                }
                 if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
                     // A lane leaving without its final export was killed.
                     let t = self.s.m.bool(true);
@@ -15124,6 +15506,14 @@ impl<'a> Lower<'a> {
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
     fn abort_block(&mut self) -> usize {
+        if let Some(primitive) = self.mesh_primitive {
+            let abort = self.s.m.new_block();
+            let previous = std::mem::replace(&mut self.cur, abort);
+            self.finish_mesh_primitive(primitive);
+            self.s.m.terminate(self.cur, Term::Ret);
+            self.cur = previous;
+            return abort;
+        }
         if let Some(a) = self.abort {
             return a;
         }

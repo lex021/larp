@@ -52,7 +52,9 @@ static uint _141;
 static bool _35296;
 
 ByteAddressBuffer table_lists : register(t252, space1);
+#ifndef LARP_NO_RT_SHADOWS
 RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
+#endif
 ByteAddressBuffer view_strides : register(t255, space1);
 cbuffer _67_69 : register(b0, space0)
 {
@@ -2708,7 +2710,7 @@ void comp_main()
                         _rp2.key53 = _2465;
                         _rp2.lod_scale = _3109;
                         _rp2.zero_term = float3(asfloat(_3261), asfloat(_3262), asfloat(_3263));
-                        ShadowRaysHit _rh2 = shadow_rays_trace(scene0, float3(asfloat(_3261), asfloat(_3262), asfloat(_3263)), _3306, float3(_3107, _3101, _3103), asfloat(_3328), _rp2, _72);
+                        ShadowRaysHit _rh2 = LARP_SHADOW_TRACE(scene0, float3(asfloat(_3261), asfloat(_3262), asfloat(_3263)), _3306, float3(_3107, _3101, _3103), asfloat(_3328), _rp2, _72);
                         uint _16457 = _rh2.kind;         // hit kind (v14): 0 at E, the commit's kind
                         uint _16458 = asuint(_rh2.t);    // t, else t max
                         uint _16459 = asuint(_rh2.j);    // J
@@ -3059,7 +3061,7 @@ void comp_main()
                                             }
                                             else
                                             {
-                                                uint _16982 = min((_16976 >> 5u), TITLE_LIMIT);
+                                                uint _16982 = title_view_slot((_16976 >> 5u), view_shifts);
                                                 uint _16983 = min(_16982, NULL_SLOT);
                                                 uint _16987 = min((min(_16982, 2097151u) << 2u), 2147483584u);
                                                 uint _16994 = min(asuint(asfloat(view_shifts.Load<uint>((_16987 >> 2u) * 4 + 0))), 2147483584u) >> 2u;
@@ -3111,7 +3113,7 @@ void comp_main()
                                             else
                                             {
                                                 uint _17156 = ((_17149 << 1u) + _17149) + (2147483647u & _17148);
-                                                uint _17159 = min(min((_17147 >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                                uint _17159 = min(title_view_slot((_17147 >> 5u), view_shifts), NULL_SLOT);
                                                 _17176 = asuint(heap_Buffer_float4(NonUniformResourceIndex(_17159)).Load(min(_17156, 134217727u)).x);
                                                 _17177 = asuint(heap_Buffer_float4(NonUniformResourceIndex(_17159)).Load(min((2u + _17156), 134217727u)).x);
                                                 _17178 = asuint(heap_Buffer_float4(NonUniformResourceIndex(_17159)).Load(min((1u + _17156), 134217727u)).x);
@@ -3125,7 +3127,7 @@ void comp_main()
                                             float2 _17206 = asfloat(uint2(heap_ByteAddressBuffer(_17184).Load<uint>(_17199 * 4 + 0), heap_ByteAddressBuffer(_17184).Load<uint>((_17199 + 1u) * 4 + 0)));
                                             uint _17208 = asuint(_17206.x);
                                             uint _17210 = asuint(_17206.y);
-                                            uint _17217 = min(min(((_16812 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                            uint _17217 = min(title_view_slot(((_16812 << 5u) >> 5u), view_shifts), NULL_SLOT);
                                             uint _17223 = asuint(heap_Buffer_float4(NonUniformResourceIndex(_17217)).Load(min((1u + ((_17176 + _17208) * _17210)), 134217727u)).x);
                                             uint _17226 = _17223 >> 9u;
                                             uint _17227 = _17223 >> 18u;
@@ -3372,8 +3374,10 @@ void comp_main()
                         ShadowRaysHit _rh1 = shadow_rays_miss(asfloat(_3328));
                         if (shows_structure(_rs1))
                         {
+#ifndef LARP_NO_RT_SHADOWS
                             RaytracingAccelerationStructure _rs1S = ResourceDescriptorHeap[_rs1];
-                            _rh1 = shadow_rays_trace(_rs1S, float3(asfloat(_3261), asfloat(_3262), asfloat(_3263)), _3306, float3(_3107, _3101, _3103), asfloat(_3328), _rp1, _72);
+#endif
+                            _rh1 = LARP_SHADOW_TRACE(_rs1S, float3(asfloat(_3261), asfloat(_3262), asfloat(_3263)), _3306, float3(_3107, _3101, _3103), asfloat(_3328), _rp1, _72);
                         }
                         uint _9473 = _rh1.kind;          // hit kind (v14): 0 at E, the commit's kind
                         uint _9474 = asuint(_rh1.t);     // t, else t max
@@ -3728,7 +3732,7 @@ void comp_main()
                                             }
                                             else
                                             {
-                                                uint _10003 = min((_9997 >> 5u), TITLE_LIMIT);
+                                                uint _10003 = title_view_slot((_9997 >> 5u), view_shifts);
                                                 uint _10004 = min(_10003, NULL_SLOT);
                                                 uint _10008 = min((min(_10003, 2097151u) << 2u), 2147483584u);
                                                 uint _10015 = min(asuint(asfloat(view_shifts.Load<uint>((_10008 >> 2u) * 4 + 0))), 2147483584u) >> 2u;
@@ -3780,7 +3784,7 @@ void comp_main()
                                             else
                                             {
                                                 uint _10177 = ((_10170 << 1u) + _10170) + (2147483647u & _10169);
-                                                uint _10180 = min(min((_10168 >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                                uint _10180 = min(title_view_slot((_10168 >> 5u), view_shifts), NULL_SLOT);
                                                 _10197 = asuint(heap_Buffer_float4(NonUniformResourceIndex(_10180)).Load(min(_10177, 134217727u)).x);
                                                 _10198 = asuint(heap_Buffer_float4(NonUniformResourceIndex(_10180)).Load(min((2u + _10177), 134217727u)).x);
                                                 _10199 = asuint(heap_Buffer_float4(NonUniformResourceIndex(_10180)).Load(min((1u + _10177), 134217727u)).x);
@@ -3794,7 +3798,7 @@ void comp_main()
                                             float2 _10227 = asfloat(uint2(heap_ByteAddressBuffer(_10205).Load<uint>(_10220 * 4 + 0), heap_ByteAddressBuffer(_10205).Load<uint>((_10220 + 1u) * 4 + 0)));
                                             uint _10229 = asuint(_10227.x);
                                             uint _10231 = asuint(_10227.y);
-                                            uint _10238 = min(min(((_9833 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                            uint _10238 = min(title_view_slot(((_9833 << 5u) >> 5u), view_shifts), NULL_SLOT);
                                             uint _10244 = asuint(heap_Buffer_float4(NonUniformResourceIndex(_10238)).Load(min((1u + ((_10197 + _10229) * _10231)), 134217727u)).x);
                                             uint _10247 = _10244 >> 9u;
                                             uint _10248 = _10244 >> 18u;
@@ -6886,7 +6890,7 @@ void comp_main()
                                     _rp4.key53 = _20039;
                                     _rp4.lod_scale = _20614;
                                     _rp4.zero_term = float3(asfloat(_20789), asfloat(_20790), asfloat(_20791));
-                                    _rh4 = shadow_rays_trace_at(scene0, float3(asfloat(_20789), asfloat(_20790), asfloat(_20791)), _20832, float3(_20608, _20610, _20612), asfloat(_20853), _rp4, _72, _17453, _20854);
+                                    _rh4 = LARP_SHADOW_TRACE_AT(scene0, float3(asfloat(_20789), asfloat(_20790), asfloat(_20791)), _20832, float3(_20608, _20610, _20612), asfloat(_20853), _rp4, _72, _17453, _20854);
                                     _30372 = asuint(_rh4.t);          // t, else t max
                                     // The committed triangle and instance pointers: after X only tested (!= 0, the kind & 4) and used as the
                                     // addresses of the structure reads, which are the committed getters below.
@@ -7032,8 +7036,10 @@ void comp_main()
                                     uint _rs3 = asuint(asfloat(heap_ByteAddressBuffer(_19690).Load<uint>((min(((_19734 < _19699) ? _19701 : _19734), 2147483584u) >> 2u) * 4 + 0))) & 16777215u;
                                     if (shows_structure(_rs3))
                                     {
+#ifndef LARP_NO_RT_SHADOWS
                                         RaytracingAccelerationStructure _rs3S = ResourceDescriptorHeap[_rs3];
-                                        _rh3 = shadow_rays_trace_at(_rs3S, float3(asfloat(_20789), asfloat(_20790), asfloat(_20791)), _20832, float3(_20608, _20610, _20612), asfloat(_20853), _rp3, _72, _17453, _20854);
+#endif
+                                        _rh3 = LARP_SHADOW_TRACE_AT(_rs3S, float3(asfloat(_20789), asfloat(_20790), asfloat(_20791)), _20832, float3(_20608, _20610, _20612), asfloat(_20853), _rp3, _72, _17453, _20854);
                                     }
                                     _25514 = asuint(_rh3.t);          // t, else t max
                                     // The committed triangle and instance pointers: after X only tested (!= 0, the kind & 4) and used as the

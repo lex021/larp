@@ -2237,6 +2237,7 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+        list.end_indirect_window();
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
@@ -4067,7 +4068,18 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(Found::Shared)
+    lookup(address, len, end, None).map(Found::Shared)
+}
+
+/// Finds the backing of a complete shader-addressed page. A loose CPU copy
+/// may cover the page only if it does not overlap a GPU-owned buffer.
+#[track_caller]
+pub(crate) fn find_memory_page(address: u64, page: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(page)?;
+    if crate::pieces::holds(address, page) {
+        return crate::pieces::answer(address);
+    }
+    lookup(address, page, end, Some(page))
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -4468,7 +4480,7 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 /// alive, the bytes of copies in the card's memory, the small copies) its
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
-fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, end: u64, page: Option<u64>) -> Option<Arc<Shadow>> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -4480,7 +4492,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let (key, seen, plan) = {
             let map = buffers();
             let Some((key, from, until)) = holding_span(&map, address, end) else {
-                return missed(map, address, end, len);
+                return missed(map, address, end, len, page);
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
@@ -4719,7 +4731,9 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
 /// lookup read it, is let go first): no copy in the first 64 KiB, else the
 /// window outside buffers ([`loose`]).
 #[track_caller]
-fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, len: u64) -> Option<Arc<Shadow>> {
+fn missed<M: std::ops::Deref<Target = Buffers>>(
+    map: M, address: u64, end: u64, len: u64, page: Option<u64>,
+) -> Option<Arc<Shadow>> {
     // The miss count (`crate::bufobj`): an ask in the two heaps that
     // finds no registered object, and whether it begins inside a
     // registered buffer and ends beyond it.
@@ -4743,7 +4757,7 @@ fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, 
         let what = if crossing { Miss::Crossing } else { Miss::Unknown };
         crate::bufobj::missed(address as usize, (end - address) as usize, std::panic::Location::caller(), what);
     }
-    loose(address, end, len <= 1)
+    loose(address, end, len <= 1, page)
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -4795,8 +4809,50 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
     covered
 }
 
+fn loose_range(
+    address: u64,
+    end: u64,
+    page: Option<u64>,
+    touches_taken: impl Fn(u64, u64) -> bool,
+) -> Option<(u64, u64)> {
+    let (start, len) = window_of(address, end, WINDOW);
+    if !touches_taken(start, len) {
+        return Some((start, len));
+    }
+    if let Some(page) = page {
+        // A directory entry selects one backing buffer for the entire page.
+        let (start, len) = window_of(address, end, page);
+        return (!touches_taken(start, len)).then_some((start, len));
+    }
+    // Narrow an ordinary view to pages of CPU memory that cover the view.
+    // A neighboring buffer may hold GPU data with no CPU copy.
+    [64 << 10, 4 << 10].into_iter().map(|grid| window_of(address, end, grid))
+        .find(|&(start, len)| !touches_taken(start, len))
+}
+
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+
+/// A GPU-only take cannot coexist with an existing CPU-mirrored window.
+/// Such a window may still be bound by recorded lists. Keep the buffer on
+/// the mirrored path, with its normal copy-back, when the ranges overlap.
+pub(crate) fn take_without_cpu_window(start: usize, len: usize) -> bool {
+    let end = (start as u64).saturating_add(len as u64);
+    let windows = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    if windows.range(..(end, 0)).any(|(&(base, bytes), shadow)| {
+        !shadow.owned && base.saturating_add(bytes) > start as u64
+    }) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(
+            address = format_args!("{start:#x}"), len,
+            "GPU buffer: kept mirrored because it overlaps a live CPU window"
+        ));
+        return false;
+    }
+    // Keep the window map locked until ownership is published so a new
+    // window cannot be inserted between the overlap check and the take.
+    crate::regions::take(start, len)
+}
 
 /// The title memory an ask through a window reads, as (address, bytes):
 /// its own range `[address, end)`, or, for an ask without a length (a root
@@ -4808,9 +4864,11 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 }
 
 #[track_caller]
-fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
+fn loose(address: u64, end: u64, unsized_ask: bool, page: Option<u64>) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = window_of(address, end, WINDOW);
+    let (start, len) = loose_range(address, end, page, |start, len| {
+        crate::regions::touches_taken(start as usize, len as usize)
+    })?;
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -4867,11 +4925,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted). That is wrong only for an
-    // ask that reads them: an ask inside a buffer gets the buffer's copy
-    // (`lookup`), and a view through the window reads its own range alone,
-    // so only an ask whose reach meets the taken buffer is said as an error.
+    // A concurrent ownership change after the range was chosen can still
+    // make an otherwise valid CPU window unusable.
     if crate::regions::touches_taken(start as usize, len as usize) {
         crate::regions::window_over_taken(
             address as usize,
@@ -4890,6 +4945,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
                 std::panic::Location::caller(),
             );
         }
+        return None;
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     let mapped = window_mapped_for(len);
@@ -4957,6 +5013,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn loose_shader_page_excludes_gpu_owned_neighbors() {
+        const PAGE: u64 = 1 << 16;
+        let taken = |from, len| from < 0x95c1af800 && from + len > 0x95c14f800;
+        let outside = 0x95c1b0000;
+        assert_eq!(loose_range(outside, outside + PAGE, Some(PAGE), taken), Some((outside, PAGE)));
+        let mixed = 0x95c140000;
+        assert_eq!(loose_range(mixed, mixed + PAGE, Some(PAGE), taken), None);
+        assert_eq!(loose_range(outside, outside + PAGE, None, taken), Some((outside, PAGE)));
+    }
+
+    #[test]
+    fn loose_shader_view_skips_taken_buffers_in_the_same_window() {
+        let taken = |from, len| from < 0x95d931158 && from + len > 0x95d92f100;
+        let address = 0x95d945a50;
+        assert_eq!(loose_range(address, address + 2048, None, taken), Some((0x95d940000, 65536)));
+        let address = 0x95d938000;
+        assert_eq!(loose_range(address, address + 2048, None, taken), Some((address, 4096)));
+        let address = 0x95d930000;
+        assert_eq!(loose_range(address, address + 4096, None, taken), None);
+    }
+
+    #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
         let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
         // Single buffer > 64 MiB must be refused, not kept.
@@ -5015,6 +5093,66 @@ mod tests {
         // An ask that crosses the window's end takes the next one too,
         // under a key of its own.
         assert_eq!(window_of(0x403f_ff00, 0x4040_0001, WINDOW), (0x4000_0000, 2 * WINDOW));
+
+    }
+}
+
+#[cfg(test)]
+mod grid_start_tests {
+    use super::{LEAD, changed_runs, changed_runs_scalar, grid_start};
+
+    const LINE: u64 = 1 << 16;
+
+    /// The view's first byte lies a whole number of elements into the
+    /// buffer from `from`, and inside the copy.
+    fn on_grid(offset: u64, element: u64, from: u64) -> bool {
+        let at = LEAD + offset;
+        from != LEAD && from % LINE == 0 && from <= at && (at - from) % element == 0
+    }
+
+    /// The two views two play runs left null: 12-byte elements in the
+    /// copy's first line, 8 and 4 bytes past an element.
+    #[test]
+    fn first_line_views_get_a_buffer_from_below_the_copy() {
+        for offset in [30_032, 8_656, 21_632] {
+            let from = grid_start(offset, 12, LEAD).expect("a line below the copy");
+            assert!(from < LEAD, "offset {offset}: from {from:#x}");
+            assert!(on_grid(offset, 12, from), "offset {offset}");
+        }
+    }
+
+    /// Without the lines below, as before, they had none.
+    #[test]
+    fn without_a_lead_first_line_views_have_none() {
+        assert_eq!(grid_start(30_032, 12, 0), None);
+        assert_eq!(grid_start(8_656, 12, 0), None);
+    }
+
+    /// Views past the first lines keep the buffer above the copy's start
+    /// they had before (one line up for 4 past an element, two for 8).
+    #[test]
+    fn later_views_keep_their_line_above() {
+        let four_past = 3 * LINE + 4 * 12 + 4 - (3 * LINE) % 12;
+        let from = grid_start(four_past, 12, LEAD).unwrap();
+        assert!(from > LEAD && on_grid(four_past, 12, from));
+        assert_eq!(grid_start(four_past, 12, 0).map(|f| f + LEAD), Some(from));
+    }
+
+    /// Every dword of the copy's first lines is reached for 12-byte elements.
+    #[test]
+    fn every_dword_in_the_first_lines_is_reached() {
+        for offset in (0..2 * LINE).step_by(4) {
+            if offset % 12 == 0 {
+                continue;
+            }
+            let from = grid_start(offset, 12, LEAD).unwrap_or_else(|| panic!("offset {offset}"));
+            assert!(on_grid(offset, 12, from), "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn no_element_no_grid() {
+        assert_eq!(grid_start(100, 0, LEAD), None);
     }
 
     #[test]
@@ -5163,64 +5301,5 @@ mod window_reach_tests {
         // One that ends below the buffer does not.
         assert!(!reaches_taken(ask, ask + 0x100, window_end, false));
         assert!(untake(taken as usize));
-    }
-}
-
-#[cfg(test)]
-mod grid_start_tests {
-    use super::{LEAD, grid_start};
-
-    const LINE: u64 = 1 << 16;
-
-    /// The view's first byte lies a whole number of elements into the
-    /// buffer from `from`, and inside the copy.
-    fn on_grid(offset: u64, element: u64, from: u64) -> bool {
-        let at = LEAD + offset;
-        from != LEAD && from % LINE == 0 && from <= at && (at - from) % element == 0
-    }
-
-    /// The two views two play runs left null: 12-byte elements in the
-    /// copy's first line, 8 and 4 bytes past an element.
-    #[test]
-    fn first_line_views_get_a_buffer_from_below_the_copy() {
-        for offset in [30_032, 8_656] {
-            let from = grid_start(offset, 12, LEAD).expect("a line below the copy");
-            assert!(from < LEAD, "offset {offset}: from {from:#x}");
-            assert!(on_grid(offset, 12, from), "offset {offset}");
-        }
-    }
-
-    /// Without the lines below, as before, they had none.
-    #[test]
-    fn without_a_lead_first_line_views_have_none() {
-        assert_eq!(grid_start(30_032, 12, 0), None);
-        assert_eq!(grid_start(8_656, 12, 0), None);
-    }
-
-    /// Views past the first lines keep the buffer above the copy's start
-    /// they had before (one line up for 4 past an element, two for 8).
-    #[test]
-    fn later_views_keep_their_line_above() {
-        let four_past = 3 * LINE + 4 * 12 + 4 - (3 * LINE) % 12;
-        let from = grid_start(four_past, 12, LEAD).unwrap();
-        assert!(from > LEAD && on_grid(four_past, 12, from));
-        assert_eq!(grid_start(four_past, 12, 0).map(|f| f + LEAD), Some(from));
-    }
-
-    /// Every dword of the copy's first lines is reached for 12-byte elements.
-    #[test]
-    fn every_dword_in_the_first_lines_is_reached() {
-        for offset in (0..2 * LINE).step_by(4) {
-            if offset % 12 == 0 {
-                continue;
-            }
-            let from = grid_start(offset, 12, LEAD).unwrap_or_else(|| panic!("offset {offset}"));
-            assert!(on_grid(offset, 12, from), "offset {offset}");
-        }
-    }
-
-    #[test]
-    fn no_element_no_grid() {
-        assert_eq!(grid_start(100, 0, LEAD), None);
     }
 }

@@ -30,7 +30,9 @@ static bool _20866;
 static const uint _85[78] = { 0u, 2u, 4u, 6u, 0u, 2u, 4u, 6u, 0u, 2u, 4u, 6u, 0u, 2u, 4u, 6u, 0u, 0u, 0u, 0u, 2u, 2u, 2u, 2u, 4u, 4u, 4u, 4u, 6u, 6u, 6u, 6u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 3212902400u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u };
 
 ByteAddressBuffer _54 : register(t252, space1);
+#ifndef LARP_NO_RT_SHADOWS
 RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
+#endif
 ByteAddressBuffer _62 : register(t255, space1);
 cbuffer _69_71 : register(b0, space0)
 {
@@ -2525,7 +2527,7 @@ void comp_main()
                         _rpF.lod_scale = _2783;
                         _rpF.zero_term = float3(asfloat(_2888), asfloat(_2889), asfloat(_2890));
                         // The pass's fixed view: root parameter 1 +0x60 on the console (0x4838), t248 on the host.
-                        ShadowRaysHit _rhF = shadow_rays_trace(scene0, float3(asfloat(_2888), asfloat(_2889), asfloat(_2890)), _2931, float3(_2776, _2778, _2780), asfloat(_2952), _rpF, _74);
+                        ShadowRaysHit _rhF = LARP_SHADOW_TRACE(scene0, float3(asfloat(_2888), asfloat(_2889), asfloat(_2890)), _2931, float3(_2776, _2778, _2780), asfloat(_2952), _rpF, _74);
                         uint _14550 = asuint(_rhF.t); // t, else t max
                         uint _14552 = asuint(_rhF.i); // I
                         uint _14551 = asuint(_rhF.j); // J
@@ -2877,7 +2879,7 @@ void comp_main()
                                             }
                                             else
                                             {
-                                                uint _15007 = min(min((_15000 >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                                uint _15007 = min(title_view_slot((_15000 >> 5u), view_shifts), NULL_SLOT);
                                                 uint _15010 = min(0u, 2147483584u) >> 2u;
                                                 float2 _15017 = asfloat(uint2(heap_srv_raw(NonUniformResourceIndex(_15007)).Load<uint>(shifted(_15007, _15010 * 4 + 0)), heap_srv_raw(NonUniformResourceIndex(_15007)).Load<uint>(shifted(_15007, (_15010 + 1u) * 4 + 0))));
                                                 uint _15024 = ((asuint(_15017.x) << 4u) & 2097136u) | 12u;
@@ -2912,7 +2914,7 @@ void comp_main()
                                             else
                                             {
                                                 uint _15132 = ((_15125 << 1u) + _15125) + (2147483647u & _15124);
-                                                uint _15135 = min(min((_15123 >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                                uint _15135 = min(title_view_slot((_15123 >> 5u), view_shifts), NULL_SLOT);
                                                 _15152 = asuint(heap_buf(NonUniformResourceIndex(_15135)).Load(min(_15132, 134217727u)).x);
                                                 _15153 = asuint(heap_buf(NonUniformResourceIndex(_15135)).Load(min((2u + _15132), 134217727u)).x);
                                                 _15154 = asuint(heap_buf(NonUniformResourceIndex(_15135)).Load(min((1u + _15132), 134217727u)).x);
@@ -2922,7 +2924,7 @@ void comp_main()
                                             float2 _15171 = asfloat(uint2(heap_srv_raw(_15161).Load<uint>(shifted(_15161, _15164 * 4 + 0)), heap_srv_raw(_15161).Load<uint>(shifted(_15161, (_15164 + 1u) * 4 + 0))));
                                             uint _15173 = asuint(_15171.x);
                                             uint _15175 = asuint(_15171.y);
-                                            uint _15182 = min(min(((_14840 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                            uint _15182 = min(title_view_slot(((_14840 << 5u) >> 5u), view_shifts), NULL_SLOT);
                                             uint _15188 = asuint(heap_buf(NonUniformResourceIndex(_15182)).Load(min((1u + ((_15152 + _15173) * _15175)), 134217727u)).x);
                                             uint _15191 = _15188 >> 9u;
                                             uint _15192 = _15188 >> 18u;
@@ -3185,8 +3187,10 @@ void comp_main()
                         ShadowRaysHit _rhH = shadow_rays_miss(asfloat(_2952));
                         if (shows_structure(_rsH))
                         {
+#ifndef LARP_NO_RT_SHADOWS
                             RaytracingAccelerationStructure _rsS = ResourceDescriptorHeap[_rsH];
-                            _rhH = shadow_rays_trace(_rsS, float3(asfloat(_2888), asfloat(_2889), asfloat(_2890)), _2931, float3(_2776, _2778, _2780), asfloat(_2952), _rpH, _74);
+#endif
+                            _rhH = LARP_SHADOW_TRACE(_rsS, float3(asfloat(_2888), asfloat(_2889), asfloat(_2890)), _2931, float3(_2776, _2778, _2780), asfloat(_2952), _rpH, _74);
                         }
                         uint _8395 = asuint(_rhH.t); // t, else t max
                         uint _8397 = asuint(_rhH.i); // I
@@ -3539,7 +3543,7 @@ void comp_main()
                                             }
                                             else
                                             {
-                                                uint _8856 = min(min((_8849 >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                                uint _8856 = min(title_view_slot((_8849 >> 5u), view_shifts), NULL_SLOT);
                                                 uint _8859 = min(0u, 2147483584u) >> 2u;
                                                 float2 _8866 = asfloat(uint2(heap_srv_raw(NonUniformResourceIndex(_8856)).Load<uint>(shifted(_8856, _8859 * 4 + 0)), heap_srv_raw(NonUniformResourceIndex(_8856)).Load<uint>(shifted(_8856, (_8859 + 1u) * 4 + 0))));
                                                 uint _8873 = ((asuint(_8866.x) << 4u) & 2097136u) | 12u;
@@ -3574,7 +3578,7 @@ void comp_main()
                                             else
                                             {
                                                 uint _8981 = ((_8974 << 1u) + _8974) + (2147483647u & _8973);
-                                                uint _8984 = min(min((_8972 >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                                uint _8984 = min(title_view_slot((_8972 >> 5u), view_shifts), NULL_SLOT);
                                                 _9001 = asuint(heap_buf(NonUniformResourceIndex(_8984)).Load(min(_8981, 134217727u)).x);
                                                 _9002 = asuint(heap_buf(NonUniformResourceIndex(_8984)).Load(min((2u + _8981), 134217727u)).x);
                                                 _9003 = asuint(heap_buf(NonUniformResourceIndex(_8984)).Load(min((1u + _8981), 134217727u)).x);
@@ -3584,7 +3588,7 @@ void comp_main()
                                             float2 _9020 = asfloat(uint2(heap_srv_raw(_9010).Load<uint>(shifted(_9010, _9013 * 4 + 0)), heap_srv_raw(_9010).Load<uint>(shifted(_9010, (_9013 + 1u) * 4 + 0))));
                                             uint _9022 = asuint(_9020.x);
                                             uint _9024 = asuint(_9020.y);
-                                            uint _9031 = min(min(((_8689 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                            uint _9031 = min(title_view_slot(((_8689 << 5u) >> 5u), view_shifts), NULL_SLOT);
                                             uint _9037 = asuint(heap_buf(NonUniformResourceIndex(_9031)).Load(min((1u + ((_9001 + _9022) * _9024)), 134217727u)).x);
                                             uint _9040 = _9037 >> 9u;
                                             uint _9041 = _9037 >> 18u;

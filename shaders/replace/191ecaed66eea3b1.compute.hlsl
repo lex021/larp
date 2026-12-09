@@ -122,7 +122,6 @@ SamplerState samp_4 : register(s4, space0);               // 0x1b6, 0x00c00000, 
 #define SAMPLER_00003092_00c00000_18500000_00000000 samp_3
 #define SAMPLER_000001b6_00c00000_14000000_00000000 samp_4
 
-static const uint TITLE_SLOTS_END = TITLE_LIMIT;  // the null slot that ends the title's slots
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
 static const uint MAX_INDEX = 134217727u;     // and on a typed element index
 
@@ -190,7 +189,7 @@ void typed_rw_store(uint e, uint i, uint w) { heap_rwbuffer(min(e, NULL_SLOT))[m
 Texture2D<float4> tex(uint e) { return heap_texture(min(e, NULL_SLOT)); }
 Texture2DArray<float4> tex_array(uint e) { return heap_texture_array(min(e, NULL_SLOT)); }
 RWTexture2D<float4> rwtex(uint e) { return heap_rwtexture(min(e, NULL_SLOT)); }
-Texture2D<float4> heap_tex(uint x) { return heap_texture(min(x >> 5u, TITLE_SLOTS_END)); }
+Texture2D<float4> heap_tex(uint x) { return heap_texture(title_view_slot(x >> 5u, view_shifts)); }
 
 // ---------------------------------------------------------------------------------------------------
 // The console's operations, as the translation computes them (larp-shader emit/lower.rs).

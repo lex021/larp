@@ -2532,11 +2532,15 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-
     HOST.get_or_init(|| match create() {
         Ok(host) => {
-            require_shader_caps(&host.device);
-            require_ray_queries(&host.device);
+            let portable_shaders = !on_wine()
+                && host.is_discrete_nvidia()
+                && shader_model_6_6(&host.device) == Some(true)
+                && (barycentrics_supported(&host.device) == Some(false)
+                    || mesh_shaders_supported(&host.device) == Some(false));
+            require_shader_caps(&host.device, portable_shaders);
+            require_ray_queries(&host.device, portable_shaders);
             Some(host)
         }
         Err(e) => {
@@ -2579,6 +2583,10 @@ pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
     if options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
         return Some(false);
     }
+    shader_model_6_6(device)
+}
+
+fn shader_model_6_6(device: &ID3D12Device) -> Option<bool> {
     let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
         HighestShaderModel: D3D_SHADER_MODEL_6_6,
     };
@@ -2659,9 +2667,9 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
 }
 
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
-/// (SM 6.6), before `require_ray_queries` runs so cards without these
-/// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
-fn require_shader_caps(device: &ID3D12Device) {
+/// (SM 6.6), before checking ray tracing. The Windows NVIDIA compatibility
+/// path can supply the missing stages in software when SM 6.6 is available.
+fn require_shader_caps(device: &ID3D12Device, portable_shaders: bool) {
     let barycentrics = barycentrics_supported(device);
     let mesh_shaders = mesh_shaders_supported(device);
     match required_shader_caps(barycentrics, mesh_shaders) {
@@ -2673,6 +2681,16 @@ fn require_shader_caps(device: &ID3D12Device) {
             tracing::warn!(
                 "host device: {} support could not be read; continuing without startup refusal",
                 shader_cap_names(barycentrics_unknown, mesh_shaders_unknown),
+            );
+        }
+        RequiredShaderCaps::Refused {
+            missing_barycentrics,
+            missing_mesh_shaders,
+        } if portable_shaders => {
+            tracing::info!(
+                missing_barycentrics,
+                missing_mesh_shaders,
+                "host device: using software shader fallbacks for missing native capabilities"
             );
         }
         RequiredShaderCaps::Refused {
@@ -2882,15 +2900,18 @@ fn ray_queries_partial(wine: bool) -> String {
 /// be dropped and the title led into a stall or crash. Warns at tier 1.0 or
 /// when the tier can't be read. `create()` has one caller, `host()`, which
 /// runs this; larp_shader's `Host` makes its own device and is not checked.
-fn require_ray_queries(device: &ID3D12Device) {
+fn require_ray_queries(device: &ID3D12Device, portable_shaders: bool) {
     let tier = raytracing_tier(device);
     let wine = on_wine();
-    match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
+    match ray_queries(tier, portable_shaders || larp_core::switch::on("LARP_ALLOW_NO_RT")) {
         RayQueries::Supported => {}
         RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
         RayQueries::Unknown => {
             tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off")
         }
+        RayQueries::AllowedWithout if portable_shaders => tracing::info!(
+            "host device: using non-DXR shader replacements where available"
+        ),
         RayQueries::AllowedWithout => tracing::warn!(
             tier = %tier_text(tier.unwrap_or(0)),
             "host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off and its work is \
@@ -3378,6 +3399,80 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Maximum geometry scratch retained by all recorded host lists.
+const MESH_SCRATCH_LIMIT: u64 = 192 << 20;
+const MESH_SCRATCH_IDLE_LIMIT: u64 = 32 << 20;
+static MESH_SCRATCH_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_SCRATCH_IDLE: Mutex<Vec<MeshScratch>> = Mutex::new(Vec::new());
+
+struct MeshScratch {
+    buffer: ID3D12Resource,
+    budget: MeshScratchBudget,
+    batch_slice_bytes: Option<u64>,
+}
+
+struct MeshScratchBudget(u64);
+
+impl MeshScratch {
+    fn new(bytes: u64, limit: u64) -> Option<Self> {
+        {
+            let mut idle = MESH_SCRATCH_IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if MESH_SCRATCH_USED.load(Ordering::Relaxed) <= limit
+                && let Some(index) = idle.iter().position(|scratch| scratch.bytes() == bytes)
+            {
+                return Some(idle.swap_remove(index));
+            }
+        }
+        let budget = MeshScratchBudget::reserve(bytes, limit).or_else(|| {
+            let unused = {
+                let mut idle = MESH_SCRATCH_IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *idle)
+            };
+            // Idle allocations never take precedence over a recording that
+            // needs a different size or must stay under a lower tier.
+            drop(unused);
+            MeshScratchBudget::reserve(bytes, limit)
+        })?;
+        let buffer = host()?.uav_buffer(Pool::Bind, bytes)?;
+        Some(Self { buffer, budget, batch_slice_bytes: None })
+    }
+
+    /// Only returned after the list's last submission has completed.
+    fn recycle(scratch: impl Iterator<Item = Self>) {
+        let mut idle = MESH_SCRATCH_IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle_bytes: u64 = idle.iter().map(Self::bytes).sum();
+        for mut scratch in scratch {
+            let bytes = scratch.bytes();
+            if idle_bytes + bytes <= MESH_SCRATCH_IDLE_LIMIT {
+                scratch.batch_slice_bytes = None;
+                idle.push(scratch);
+                idle_bytes += bytes;
+            }
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.budget.0
+    }
+}
+
+impl MeshScratchBudget {
+    fn reserve(bytes: u64, limit: u64) -> Option<Self> {
+        MESH_SCRATCH_USED
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&next| next <= limit)
+            })
+            .ok()?;
+        Some(Self(bytes))
+    }
+}
+
+impl Drop for MeshScratchBudget {
+    fn drop(&mut self) {
+        MESH_SCRATCH_USED.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -3467,6 +3562,8 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    mesh_output: Mutex<Vec<MeshScratch>>,
+    mesh_indices: Mutex<Vec<MeshScratch>>,
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
@@ -3500,6 +3597,8 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// Writes and ordering boundaries invalidate speculative indirect reads.
+    indirect_epoch: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -4044,6 +4143,27 @@ static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// 6, taken as [`MESH_GROUPS`] is): those whose counts it changed, and
 /// all.
 static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+const BASE_BUDGET_WORDS: usize = 10;
+const MESH_COUNT_WORDS: usize = 8;
+static MESH_ARGUMENT_COUNTS: [std::sync::atomic::AtomicU64; MESH_COUNT_WORDS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; MESH_COUNT_WORDS];
+
+fn indirect_budget_words() -> usize {
+    BASE_BUDGET_WORDS + usize::from(crate::indirect::mesh_counts_enabled()) * MESH_COUNT_WORDS
+}
+
+pub(crate) fn report_mesh_arguments(frames: f64) {
+    if !crate::indirect::mesh_counts_enabled() {
+        return;
+    }
+    let [asked, accepted, empty, changed, ahead_asked, ahead_accepted, ahead_empty, ahead_changed] =
+        MESH_ARGUMENT_COUNTS.each_ref().map(|count| count.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(target: "larp_gpu::cardzones",
+        "Pascal indirect mesh per frame: requested groups {asked:.0}, accepted {accepted:.0}, empty commands {empty:.1}, \
+         changed group counts {changed:.1}; lookahead records separately: requested groups {ahead_asked:.0}, \
+         accepted {ahead_accepted:.0}, empty commands {ahead_empty:.1}, changed group counts {ahead_changed:.1}");
+}
 
 /// `LARP_GPU_TIMING`: whether the timing run is on. In every build a
 /// queue's submissions then wait for the card one by one ([`late`] is off).
@@ -4870,6 +4990,7 @@ struct Deferred {
     /// For `crate::copyback`: the copies of readback objects recorded
     /// behind the list's submission, landed once it has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
+    mesh_ab: Vec<crate::mesh_ab::Trial>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -4929,6 +5050,7 @@ impl Deferred {
             texture_backs,
             readbacks,
             readback_backs,
+            mesh_ab,
             budget_zeroed,
             indirect_used,
             open_uses,
@@ -4956,6 +5078,7 @@ impl Deferred {
         texture_backs.reuse();
         readbacks.reuse();
         readback_backs.reuse();
+        mesh_ab.clear();
         *budget_zeroed = false;
         *indirect_used = 0;
         open_uses.reuse();
@@ -7688,6 +7811,9 @@ fn read_backs(list: &HostList) {
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
+    for trial in &list.deferred().mesh_ab {
+        trial.landed();
+    }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -7940,6 +8066,8 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                mesh_output: Mutex::default(),
+                mesh_indices: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
@@ -7949,6 +8077,7 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -11949,9 +12078,15 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            if let Some([local, shared]) = host().and_then(Host::video_memory_groups) {
+                tracing::error!(
+                    local_used_mib = local[1] >> 20, local_budget_mib = local[0] >> 20,
+                    shared_used_mib = shared[1] >> 20, shared_budget_mib = shared[0] >> 20,
+                    mesh_scratch_mib = MESH_SCRATCH_USED.load(Ordering::Relaxed) >> 20,
+                    "host command list close failed: video memory usage"
+                );
+            }
+            fail(format_args!("a host command list did not close ({e})"));
         }
         self.closed_side(LEASE_LIST);
     }
@@ -12030,6 +12165,12 @@ impl HostList {
             deferred.clear();
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
+            }
+        }
+        for scratch in [&self.mesh_output, &self.mesh_indices] {
+            let mut scratch = scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if !scratch.is_empty() {
+                MeshScratch::recycle(scratch.drain(..));
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -13071,7 +13212,13 @@ impl HostList {
                     asked[1].fetch_max(u64::from(words.add(8).read_volatile()), Ordering::Relaxed);
                     asked[2].fetch_max(u64::from(words.add(9).read_volatile()), Ordering::Relaxed);
                 }
-                for k in 0..10 {
+                if crate::indirect::mesh_counts_enabled() {
+                    for (k, count) in MESH_ARGUMENT_COUNTS.iter().enumerate() {
+                        let value = words.add(BASE_BUDGET_WORDS + k).read_volatile();
+                        count.fetch_add(u64::from(value), Ordering::Relaxed);
+                    }
+                }
+                for k in 0..indirect_budget_words() {
                     words.add(k).write_volatile(0);
                 }
             })));
@@ -13104,8 +13251,8 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
+        let zeros: [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER; BASE_BUDGET_WORDS + MESH_COUNT_WORDS] = std::array::from_fn(|word| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+            Dest: at + word as u64 * 4,
             Value: 0,
         });
         // SAFETY: an open list; the buffer is the list's own and in the
@@ -13116,7 +13263,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            list2.WriteBufferImmediate(indirect_budget_words() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -13146,7 +13293,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
+            self.list.CopyBufferRegion(mapped, 0, card, 0, (indirect_budget_words() * size_of::<u32>()) as u64);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -13190,6 +13337,70 @@ impl HostList {
         if let Some((old_buf, _)) = old {
             self.keep(&old_buf);
         }
+        Some(buffer)
+    }
+
+    /// List-owned geometry storage, returned to COMMON after each mesh draw.
+    pub(crate) fn mesh_output(&self, slice_bytes: u64, records: u32) -> Option<ID3D12Resource> {
+        let bytes = slice_bytes * u64::from(records);
+        let mut slot = self.mesh_output.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(output) = slot.last() && output.bytes() >= bytes {
+            return Some(output.buffer.clone());
+        }
+        let capacity = bytes.max(1).next_multiple_of(64 << 10);
+        let mut output = MeshScratch::new(capacity, MESH_SCRATCH_LIMIT)?;
+        output.batch_slice_bytes = (records > 1).then_some(slice_bytes);
+        let buffer = output.buffer.clone();
+        // Earlier allocations remain alive until the list's last submission
+        // finishes and its recording is cleared.
+        slot.push(output);
+        self.dirty.store(true, Ordering::Relaxed);
+        Some(buffer)
+    }
+
+    /// Keep a reserve for command lists that open during heavy rendering.
+    /// Indirect conversion receives the actual capacity before reading GPU arguments.
+    pub(crate) fn indirect_mesh_output(&self, group_bytes: u64) -> Option<(ID3D12Resource, u32)> {
+        let mut slot = self.mesh_output.lock().unwrap_or_else(|e| e.into_inner());
+        let groups = |bytes: u64| (bytes / group_bytes).min(65_535) as u32;
+        if let Some(output) = slot.last() {
+            // A batched allocation holds several records. Keep the per-record
+            // capacity stable when the next call reuses the same allocation.
+            let bytes = output.batch_slice_bytes.unwrap_or_else(|| output.bytes());
+            if bytes >= group_bytes {
+                return Some((output.buffer.clone(), groups(bytes)));
+            }
+        }
+        let tiers = [(8 << 20, 64 << 20), (4 << 20, 128 << 20), (2 << 20, 168 << 20),
+            (1 << 20, 184 << 20), (256 << 10, MESH_SCRATCH_LIMIT)];
+        let Some(output) = tiers.into_iter()
+            .filter(|&(bytes, _)| bytes >= group_bytes)
+            .find_map(|(bytes, limit)| MeshScratch::new(bytes, limit))
+        else {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| tracing::warn!(
+                used = MESH_SCRATCH_USED.load(Ordering::Relaxed), group_bytes,
+                limit = MESH_SCRATCH_LIMIT, "compute mesh: scratch budget exhausted"
+            ));
+            return None;
+        };
+        let result = (output.buffer.clone(), groups(output.bytes()));
+        slot.push(output);
+        self.dirty.store(true, Ordering::Relaxed);
+        Some(result)
+    }
+
+    /// Dedicated index and draw argument storage. Keep earlier allocations alive
+    /// through submission, and leave part of the shared budget for geometry.
+    pub(crate) fn mesh_indices(&self, bytes: u64) -> Option<ID3D12Resource> {
+        let mut slot = self.mesh_indices.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(output) = slot.last() && output.bytes() >= bytes {
+            return Some(output.buffer.clone());
+        }
+        let output = MeshScratch::new(bytes.next_multiple_of(64 << 10), 168 << 20)?;
+        let buffer = output.buffer.clone();
+        slot.push(output);
+        self.dirty.store(true, Ordering::Relaxed);
         Some(buffer)
     }
 
@@ -13241,6 +13452,14 @@ impl HostList {
     /// the list asked for is in `refreshed`.
     pub(crate) fn refresh_key(&self) -> (u64, u64) {
         (self.id(), self.refresh_epoch.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn indirect_epoch(&self) -> u64 {
+        self.indirect_epoch.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn end_indirect_window(&self) {
+        self.indirect_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Diagnostics (the repeat check): whether the list asked a refresh of
@@ -13319,6 +13538,10 @@ impl HostList {
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
         self.deferred().held.push(thing);
+    }
+
+    pub(crate) fn keep_mesh_ab(&self, trial: crate::mesh_ab::Trial) {
+        self.deferred().mesh_ab.push(trial);
     }
 
     /// The title's occlusion queries on the list (`crate::query`).
@@ -19462,6 +19685,8 @@ pub(crate) mod pix_test_support {
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
+            mesh_output: Mutex::default(),
+            mesh_indices: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
             repeat: std::sync::atomic::AtomicU8::new(0),
@@ -19471,6 +19696,7 @@ pub(crate) mod pix_test_support {
             card_closed: Mutex::default(),
             id: std::sync::atomic::AtomicU64::new(fresh_id()),
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+            indirect_epoch: std::sync::atomic::AtomicU64::new(0),
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),

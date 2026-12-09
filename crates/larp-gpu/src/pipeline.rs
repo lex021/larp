@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+pub use created::visit_drawn_mesh_pairs;
+
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
         0x765a30f3,
@@ -64,6 +66,7 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    mesh: OnceLock<Option<MeshShaders>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +115,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                mesh: OnceLock::new(),
             })
         })
         .clone()
@@ -137,7 +141,97 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
 }
 
+pub(crate) struct MeshShaders {
+    pub(crate) compute: Arc<Shader>,
+    pub(crate) vertex: Arc<Shader>,
+    pub(crate) output: larp_shader::emit::MeshOutput,
+    pub(crate) inline_pipeline: std::sync::Arc<OnceLock<Option<host::HostPipeline>>>,
+    split: OnceLock<Option<[Arc<Shader>; 2]>>,
+}
+
 impl Shader {
+    pub(crate) fn mesh_shaders(&self) -> Option<&MeshShaders> {
+        self.mesh.get_or_init(|| {
+            let make = || -> Result<MeshShaders, String> {
+                use larp_shader::{Container, FourCC};
+                let (cs, output) = larp_shader::emit::translate_mesh_compute(&self.container, false)
+                    .map_err(|error| error.to_string())?;
+                let vs = larp_shader::emit::mesh_compute_vertex(&self.container, output)
+                    .map_err(|error| error.to_string())?;
+                let native = Container::parse(&self.container).map_err(|error| error.to_string())?;
+                let part = native.part(FourCC::DXIL).ok_or("no native shader")?;
+                let programs = larp_shader::native_programs(part.data).map_err(|error| error.to_string())?;
+                let make_stage = |stage, translated| Arc::new(Shader {
+                    stage,
+                    hash: self.hash.clone(),
+                    container: Vec::new(),
+                    translated: OnceLock::from(Some(translated)),
+                    quad: OnceLock::new(),
+                    mesh: OnceLock::new(),
+                });
+                let compute = make_stage("compute", native_half(cs, programs));
+                let vertex = make_stage("vertex", Translated {
+                    host: vs,
+                    used: Vec::new(),
+                    stores: false,
+                    stores_by_address: false,
+                    stores_images: false,
+                    threads: None,
+                    replaced: false,
+                });
+                Ok(MeshShaders { compute, vertex, output, inline_pipeline: Default::default(), split: OnceLock::new() })
+            };
+            make().inspect_err(|error| tracing::warn!(hash=%self.hash, %error, "compute mesh translation refused")).ok()
+        }).as_ref()
+    }
+
+    pub(crate) fn split_mesh(&self) -> Option<&[Arc<Shader>; 2]> {
+        self.mesh_shaders()?.split.get_or_init(|| {
+            let make = || -> Result<_, String> {
+                use larp_shader::{Container, FourCC};
+                let native = Container::parse(&self.container).map_err(|error| error.to_string())?;
+                let part = native.part(FourCC::DXIL).ok_or("no native shader")?;
+                let programs = larp_shader::native_programs(part.data).map_err(|error| error.to_string())?;
+                if programs.is_empty() || programs.iter().any(|p| stores(p) || stores_images(p) || stores_by_address(p)) {
+                    return Err("shader writes to title memory".to_owned());
+                }
+                let (indices, vertex, _) = larp_shader::emit::translate_split_mesh(&self.container)
+                    .map_err(|error| error.to_string())?;
+                let stage = |stage, host, programs| Arc::new(Shader {
+                    stage,
+                    hash: self.hash.clone(),
+                    container: Vec::new(),
+                    translated: OnceLock::from(Some(native_half(host, programs))),
+                    quad: OnceLock::new(),
+                    mesh: OnceLock::new(),
+                });
+                Ok([stage("compute", indices, programs.clone()), stage("vertex", vertex, programs)])
+            };
+            make().inspect_err(|error| tracing::debug!(hash=%self.hash, %error, "Pascal vertex recomputation unavailable")).ok()
+        }).as_ref()
+    }
+
+    pub(crate) fn make_inline_mesh(&self) -> Option<host::HostPipeline> {
+        use larp_shader::{Container, FourCC};
+        let make = || -> Result<_, String> {
+            let (shader, _) = larp_shader::emit::translate_mesh_compute(&self.container, true)
+                .map_err(|error| error.to_string())?;
+            let native = Container::parse(&self.container).map_err(|error| error.to_string())?;
+            let part = native.part(FourCC::DXIL).ok_or("no native shader")?;
+            let programs = larp_shader::native_programs(part.data).map_err(|error| error.to_string())?;
+            let compute = Arc::new(Shader {
+                stage: "compute",
+                hash: self.hash.clone(),
+                container: Vec::new(),
+                translated: OnceLock::from(Some(native_half(shader, programs))),
+                quad: OnceLock::new(),
+                mesh: OnceLock::new(),
+            });
+            host::HostPipeline::new(&[compute], None, false).ok_or_else(|| "host refused the compute pipeline".to_owned())
+        };
+        make().inspect_err(|error| tracing::warn!(hash=%self.hash, %error, "inline mesh index export unavailable")).ok()
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -380,6 +474,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        mesh: OnceLock::new(),
     }))
 }
 
@@ -578,6 +673,14 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+pub(crate) fn shaders(this: This) -> &'static [Arc<Shader>] {
+    if this.is_null() { &[] } else { &pipeline(this).shaders }
+}
+
+pub(crate) fn unavailable(this: This) -> &'static str {
+    if this.is_null() { "no title pipeline is bound" } else { pipeline(this).host.unavailable() }
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel

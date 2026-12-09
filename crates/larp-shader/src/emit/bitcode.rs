@@ -429,6 +429,29 @@ impl Module {
         }
     }
 
+    /// Low zero bits established by an emitted i32 shift or mask. Unfilled
+    /// phis and values without a local proof contribute no known bits.
+    pub fn i32_low_zeros(&self, v: V) -> u32 {
+        fn count(m: &Module, v: V, depth: u8) -> u32 {
+            if let Some(value) = m.int_value(v) {
+                return (value as u32).trailing_zeros();
+            }
+            let V::Inst(i) = v else { return 0 };
+            if depth == 0 {
+                return 0;
+            }
+            match m.insts[i as usize].op {
+                Op::Bin(Bin::Shl, a, b) => m.int_value(b)
+                    .and_then(|shift| u32::try_from(shift).ok()).filter(|&shift| shift < 32)
+                    .map_or(0, |shift| (shift + count(m, a, depth - 1)).min(32)),
+                Op::Bin(Bin::And, a, b) => count(m, a, depth - 1).max(count(m, b, depth - 1)),
+                Op::Select(_, a, b) => count(m, a, depth - 1).min(count(m, b, depth - 1)),
+                _ => 0,
+            }
+        }
+        count(self, v, 4)
+    }
+
     /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
     pub fn float_k(&self, mut v: V) -> Option<f32> {
         loop {

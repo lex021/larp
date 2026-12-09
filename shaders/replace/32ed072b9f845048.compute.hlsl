@@ -35,6 +35,7 @@
 //   a count past 0xfffe as a hit.
 
 #include "view_heap_layout.hlsli"
+#include "ray_query_compat.hlsli"
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
@@ -44,7 +45,7 @@ cbuffer _36_38 : register(b0, space0)
 };
 
 // The host top level of structure view 0 (table at root parameter 1, dword 8; site 1).
-uniform RaytracingAccelerationStructure _32 : register(t248, space1);
+LARP_RAY_SCENE(_32, t248);
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -59,7 +60,7 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _241;
+static LARP_RAY_QUERY(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES) _241;
 
 uint spvPackHalf2x16(float2 value)
 {

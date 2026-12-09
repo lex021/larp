@@ -112,6 +112,11 @@ use windows::core::Interface;
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
+pub(crate) const MESH_ARGUMENTS: &str = "layer: Pascal mesh indirect arguments";
+pub(crate) const MESH_COMPACTION: &str = "layer: Pascal mesh index compaction";
+pub(crate) const COPIES: &str = "title resource copies on GPU";
+const MESH_COMPUTE: &str = "Pascal mesh compute: ";
+pub(crate) const TARGET_SEPARATOR: &str = " | target ";
 
 /// The mark behind the layer's answer to the title's upscaler dispatch
 /// ([`own`]; `crate::dlss`, `crate::fsr`): what the title records from
@@ -975,12 +980,32 @@ pub(crate) fn report() {
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        let mut totals = [0; 8];
         for (name, s) in &sums {
+            let category = match name.as_str() {
+                MESH_ARGUMENTS => 0,
+                MESH_COMPACTION => 1,
+                name if name.starts_with(MESH_COMPUTE) => 2,
+                name if name == "draws" || name.starts_with(DRAWS) || name.starts_with("draws |") => 3,
+                name if name == "dispatches" || name.starts_with("compute ") || name.contains(" [compute ") => 4,
+                COPIES => 5,
+                name if name.starts_with("layer: ") => 6,
+                _ => 7,
+            };
+            totals[category] += s.ticks;
             if let Some(programs) = name.strip_prefix(DRAWS) {
+                let programs = programs.split_once(TARGET_SEPARATOR).map_or(programs, |(programs, _)| programs);
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
         }
+        let [arguments, compact, mesh, draw, compute, copies, layer, other] = totals.map(|ticks| ms(ticks) / frames);
+        tracing::info!(
+            "GPU work per frame{tag}: mesh args {arguments:.3} ms, mesh compaction {compact:.3} ms, mesh compute {mesh:.3} ms, \
+             draws {draw:.3} ms, other compute {compute:.3} ms, copies {copies:.3} ms, other layer work {layer:.3} ms, other commands {other:.3} ms, \
+             between lists {:.3} ms",
+            ms(gaps.all.ticks) / frames,
+        );
         all.extend(
             sums.into_iter()
                 .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
@@ -1047,6 +1072,8 @@ pub(crate) fn report() {
         draws.join("; ")
     );
     crate::framewaits::report(frames);
+    crate::draw::report_mesh_windows(frames);
+    crate::host::report_mesh_arguments(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {
@@ -1069,6 +1096,9 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
         let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
         let text = match (p.compute, programs.is_empty()) {
             (true, true) => "dispatches".to_owned(),
+            (true, false) if p.stages.iter().any(|s| s.root_uavs.iter().any(|&(slot, _)| slot == larp_shader::emit::SLOT_MESH_OUTPUT)) => {
+                format!("{MESH_COMPUTE}{}", programs.join(" + "))
+            }
             (true, false) => programs.join(" + "),
             (false, true) => "draws".to_owned(),
             (false, false) => format!("{DRAWS}{}", programs.join(" + ")),

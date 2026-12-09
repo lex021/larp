@@ -223,13 +223,28 @@ fn made() -> Option<&'static Ready> {
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
-    let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
+    let tier = ray_query_tier(&host.device);
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = %crate::host::tier_text(tier), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
         return None;
     }
+    make_ready_on(host)
+}
+
+fn ray_query_tier(device: &ID3D12Device) -> i32 {
+    crate::host::raytracing_tier(device).unwrap_or(0)
+}
+
+pub(crate) fn supports_ray_queries() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host().is_some_and(|host| *SUPPORTED.get_or_init(|| {
+        ray_query_tier(&host.device) >= D3D12_RAYTRACING_TIER_1_1.0
+    }))
+}
+
+fn make_ready_on(host: &'static crate::host::Host) -> Option<Ready> {
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;

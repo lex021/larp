@@ -28,7 +28,9 @@ static uint _4179;
 static bool _18858;
 
 ByteAddressBuffer _54 : register(t252, space1);
+#ifndef LARP_NO_RT_SHADOWS
 RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
+#endif
 ByteAddressBuffer _62 : register(t255, space1);
 cbuffer _69_71 : register(b0, space0)
 {
@@ -2467,7 +2469,7 @@ void comp_main()
                         _rpF.lod_scale = _2731;
                         _rpF.zero_term = float3(asfloat(_2836), asfloat(_2837), asfloat(_2838));
                         // The pass's fixed view: root parameter 1 +0x60 on the console (0x4780), t248 on the host.
-                        ShadowRaysHit _rhF = shadow_rays_trace(scene0, float3(asfloat(_2836), asfloat(_2837), asfloat(_2838)), _2878, float3(_2725, _2727, _2729), asfloat(_2899), _rpF, _74);
+                        ShadowRaysHit _rhF = LARP_SHADOW_TRACE(scene0, float3(asfloat(_2836), asfloat(_2837), asfloat(_2838)), _2878, float3(_2725, _2727, _2729), asfloat(_2899), _rpF, _74);
                         uint _14464 = asuint(_rhF.t); // t, else t max
                         uint _14466 = asuint(_rhF.i); // I
                         uint _14465 = asuint(_rhF.j); // J
@@ -2693,7 +2695,7 @@ void comp_main()
                                             }
                                             else
                                             {
-                                                uint _14915 = min(min((_14908 >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                                uint _14915 = min(title_view_slot((_14908 >> 5u), view_shifts), NULL_SLOT);
                                                 uint _14918 = min(0u, 2147483584u) >> 2u;
                                                 float2 _14925 = asfloat(uint2(heap_srv_raw(NonUniformResourceIndex(_14915)).Load<uint>(shifted(_14915, _14918 * 4 + 0)), heap_srv_raw(NonUniformResourceIndex(_14915)).Load<uint>(shifted(_14915, (_14918 + 1u) * 4 + 0))));
                                                 uint _14932 = ((asuint(_14925.x) << 4u) & 2097136u) | 12u;
@@ -2728,7 +2730,7 @@ void comp_main()
                                             else
                                             {
                                                 uint _15040 = ((_15033 << 1u) + _15033) + (2147483647u & _15032);
-                                                uint _15043 = min(min((_15031 >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                                uint _15043 = min(title_view_slot((_15031 >> 5u), view_shifts), NULL_SLOT);
                                                 _15060 = asuint(heap_buf(NonUniformResourceIndex(_15043)).Load(min(_15040, 134217727u)).x);
                                                 _15061 = asuint(heap_buf(NonUniformResourceIndex(_15043)).Load(min((2u + _15040), 134217727u)).x);
                                                 _15062 = asuint(heap_buf(NonUniformResourceIndex(_15043)).Load(min((1u + _15040), 134217727u)).x);
@@ -2738,7 +2740,7 @@ void comp_main()
                                             float2 _15079 = asfloat(uint2(heap_srv_raw(_15069).Load<uint>(shifted(_15069, _15072 * 4 + 0)), heap_srv_raw(_15069).Load<uint>(shifted(_15069, (_15072 + 1u) * 4 + 0))));
                                             uint _15081 = asuint(_15079.x);
                                             uint _15083 = asuint(_15079.y);
-                                            uint _15090 = min(min(((_14749 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                            uint _15090 = min(title_view_slot(((_14749 << 5u) >> 5u), view_shifts), NULL_SLOT);
                                             uint _15096 = asuint(heap_buf(NonUniformResourceIndex(_15090)).Load(min((1u + ((_15060 + _15081) * _15083)), 134217727u)).x);
                                             uint _15099 = _15096 >> 9u;
                                             uint _15100 = _15096 >> 18u;
@@ -2898,8 +2900,10 @@ void comp_main()
                         ShadowRaysHit _rhH = shadow_rays_miss(asfloat(_2899));
                         if (shows_structure(_rsH))
                         {
+#ifndef LARP_NO_RT_SHADOWS
                             RaytracingAccelerationStructure _rsS = ResourceDescriptorHeap[_rsH];
-                            _rhH = shadow_rays_trace(_rsS, float3(asfloat(_2836), asfloat(_2837), asfloat(_2838)), _2878, float3(_2725, _2727, _2729), asfloat(_2899), _rpH, _74);
+#endif
+                            _rhH = LARP_SHADOW_TRACE(_rsS, float3(asfloat(_2836), asfloat(_2837), asfloat(_2838)), _2878, float3(_2725, _2727, _2729), asfloat(_2899), _rpH, _74);
                         }
                         uint _8330 = asuint(_rhH.t); // t, else t max
                         uint _8332 = asuint(_rhH.i); // I
@@ -3126,7 +3130,7 @@ void comp_main()
                                             }
                                             else
                                             {
-                                                uint _8785 = min(min((_8778 >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                                uint _8785 = min(title_view_slot((_8778 >> 5u), view_shifts), NULL_SLOT);
                                                 uint _8788 = min(0u, 2147483584u) >> 2u;
                                                 float2 _8795 = asfloat(uint2(heap_srv_raw(NonUniformResourceIndex(_8785)).Load<uint>(shifted(_8785, _8788 * 4 + 0)), heap_srv_raw(NonUniformResourceIndex(_8785)).Load<uint>(shifted(_8785, (_8788 + 1u) * 4 + 0))));
                                                 uint _8802 = ((asuint(_8795.x) << 4u) & 2097136u) | 12u;
@@ -3161,7 +3165,7 @@ void comp_main()
                                             else
                                             {
                                                 uint _8910 = ((_8903 << 1u) + _8903) + (2147483647u & _8902);
-                                                uint _8913 = min(min((_8901 >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                                uint _8913 = min(title_view_slot((_8901 >> 5u), view_shifts), NULL_SLOT);
                                                 _8930 = asuint(heap_buf(NonUniformResourceIndex(_8913)).Load(min(_8910, 134217727u)).x);
                                                 _8931 = asuint(heap_buf(NonUniformResourceIndex(_8913)).Load(min((2u + _8910), 134217727u)).x);
                                                 _8932 = asuint(heap_buf(NonUniformResourceIndex(_8913)).Load(min((1u + _8910), 134217727u)).x);
@@ -3171,7 +3175,7 @@ void comp_main()
                                             float2 _8949 = asfloat(uint2(heap_srv_raw(_8939).Load<uint>(shifted(_8939, _8942 * 4 + 0)), heap_srv_raw(_8939).Load<uint>(shifted(_8939, (_8942 + 1u) * 4 + 0))));
                                             uint _8951 = asuint(_8949.x);
                                             uint _8953 = asuint(_8949.y);
-                                            uint _8960 = min(min(((_8619 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                            uint _8960 = min(title_view_slot(((_8619 << 5u) >> 5u), view_shifts), NULL_SLOT);
                                             uint _8966 = asuint(heap_buf(NonUniformResourceIndex(_8960)).Load(min((1u + ((_8930 + _8951) * _8953)), 134217727u)).x);
                                             uint _8969 = _8966 >> 9u;
                                             uint _8970 = _8966 >> 18u;

@@ -119,6 +119,7 @@
 //   the same in every lane once that descriptor is.
 
 #include "view_heap_layout.hlsli"
+#include "ray_query_compat.hlsli"
 
 static uint _31330;
 
@@ -131,11 +132,11 @@ struct BindlessCBV_1_1_1
 
 ByteAddressBuffer _50 : register(t252, space1);
 // The host top level of structure view 0 (table at root parameter 1, +0x20: sites 1, 3, 5, 6).
-RaytracingAccelerationStructure scene0 : register(t248, space1);
+LARP_RAY_SCENE(scene0, t248);
 // The host top level of structure view 1 (table at root parameter 1, +0x80: sites 2, 4).
-RaytracingAccelerationStructure scene1 : register(t249, space1);
+LARP_RAY_SCENE(scene1, t249);
 // The host top level of structure view 2 (table at root parameter 1, +0xE0: site 7).
-RaytracingAccelerationStructure scene2 : register(t250, space1);
+LARP_RAY_SCENE(scene2, t250);
 // The layer's copies of its bottom levels' triangle positions (crates/larp-gpu/src/rt.rs, Range):
 // a copy is dword 0 the geometries G, dwords 1..G each geometry's first triangle, dword G + 1 the
 // triangles, then from byte 4 (G + 2) 36 bytes a triangle: its vertices' float3 in index order,
@@ -1044,7 +1045,7 @@ void comp_main()
                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                LARP_RAY_QUERY(RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq;
                                                 rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
                                                 while (rq.Proceed())
                                                 {
@@ -1290,7 +1291,7 @@ void comp_main()
                                                                 }
                                                                 precise float _15018 = 1.0f - _14472;
                                                                 precise float _15020 = _15018 - _14464;
-                                                                uint _15022 = (min(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_14851 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT));
+                                                                uint _15022 = (title_view_slot(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_14851 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), view_shifts));
                                                                 uint _15025 = 0u >> 2u;
                                                                 float2 _15032 = asfloat(uint2(heap_srv_raw(NonUniformResourceIndex(_15022)).Load<uint>(shifted(_15022, _15025 * 4 + 0)), heap_srv_raw(NonUniformResourceIndex(_15022)).Load<uint>(shifted(_15022, (_15025 + 1u) * 4 + 0))));
                                                                 uint _15039 = ((asuint(_15032.x) << 4u) & 2097136u) | 12u;
@@ -1306,7 +1307,7 @@ void comp_main()
                                                                 uint _15106 = _15072 + (254u & (_15047 >> 13u));
                                                                 uint _15117 = asuint(asfloat(heap_srv_raw(NonUniformResourceIndex(_15022)).Load<uint>(shifted(_15022, (min((2147483644u & _15106), 2147483584u) >> 2u) * 4 + 0))));
                                                                 uint _15123 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_14851 + 16u) >> 2u) * 4 + 0)))) << 5u;
-                                                                uint _15127 = (min((_15123 >> 5u), TITLE_LIMIT));
+                                                                uint _15127 = (title_view_slot((_15123 >> 5u), view_shifts));
                                                                 uint _15132 = (_14707 && (_14708 && (1u == (1u & (_15106 >> 1u))))) ? (_15117 >> 16u) : (65535u & _15117);
                                                                 bool _15135 = _14707 && (_14708 && (1u == (1u & (asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_14851 + 4u) >> 2u) * 4 + 0)))) >> 6u))));
                                                                 uint _15136 = _15135 ? _15132 : _15092;
@@ -1447,7 +1448,7 @@ void comp_main()
                                                                 {
                                                                     uint _15352 = _15347;
                                                                     uint _15358_dummy_parameter;
-                                                                    uint2 _15358 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_15352 >> 5u), TITLE_LIMIT)))), 0u, _15358_dummy_parameter);
+                                                                    uint2 _15358 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_15352 >> 5u), view_shifts)))), 0u, _15358_dummy_parameter);
                                                                     uint _15361 = _15358.x - 1u;
                                                                     _15351 = ((_15361 << 30u) >> 30u) | ((((_15361 >> 2u) & 16383u) | ((_15358.y - 1u) << 14u)) << 2u);
                                                                 }
@@ -1456,7 +1457,7 @@ void comp_main()
                                                                 {
                                                                     uint _15378 = _15347;
                                                                     uint _15384_dummy_parameter;
-                                                                    uint2 _15384 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_15378 >> 5u), TITLE_LIMIT)))), 0u, _15384_dummy_parameter);
+                                                                    uint2 _15384 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_15378 >> 5u), view_shifts)))), 0u, _15384_dummy_parameter);
                                                                     _15394 = (((((_15384.x - 1u) >> 2u) & 16383u) | ((_15384.y - 1u) << 14u)) >> 14u) & 65535u;
                                                                 }
                                                                 uint _15411;
@@ -1464,7 +1465,7 @@ void comp_main()
                                                                 {
                                                                     uint _15400 = _15347;
                                                                     uint _15406;
-                                                                    spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_15400 >> 5u), TITLE_LIMIT)))), 0u, _15406);
+                                                                    spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_15400 >> 5u), view_shifts)))), 0u, _15406);
                                                                     _15411 = ((2415923116u | ((_15406 - 1u) << 16u)) >> 12u) & 15u;
                                                                 }
                                                                 uint _15414 = _15411 & 31u;
@@ -1477,7 +1478,7 @@ void comp_main()
                                                                 precise float _15440 = (-5.0f) + _15439;
                                                                 float _15445 = max(0.0f, _15440);
                                                                 bool _15455 = _14707 && (_14708 && (3u == (7u & asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_14851 >> 2u) * 4 + 0)))))));
-                                                                bool _15473 = _14707 && (_14708 && (0.100000001490116119384765625f <= heap_tex2d(NonUniformResourceIndex((min((_15347 >> 5u), TITLE_LIMIT)))).SampleLevel(_70, float2(_15340, _15342), asfloat(_15455 ? 1077936128u : asuint(min(_15437, _15445)))).w));
+                                                                bool _15473 = _14707 && (_14708 && (0.100000001490116119384765625f <= heap_tex2d(NonUniformResourceIndex((title_view_slot((_15347 >> 5u), view_shifts)))).SampleLevel(_70, float2(_15340, _15342), asfloat(_15455 ? 1077936128u : asuint(min(_15437, _15445)))).w));
                                                                 _15476 = _15473 ? _12686 : ((_15455 ? _832 : 1u) + _12686);
                                                                 _15477 = uint(_15473);
                                                                 _15478 = _15299;
@@ -2939,7 +2940,7 @@ void comp_main()
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                    LARP_RAY_QUERY(RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq;
                                                     rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
                                                     while (rq.Proceed())
                                                     {
@@ -3335,7 +3336,7 @@ void comp_main()
                                                                     }
                                                                     precise float _19641 = 1.0f - _18904;
                                                                     precise float _19643 = _19641 - _18896;
-                                                                    uint _19645 = (min(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_19474 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT));
+                                                                    uint _19645 = (title_view_slot(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_19474 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), view_shifts));
                                                                     uint _19648 = 0u >> 2u;
                                                                     float2 _19655 = asfloat(uint2(heap_srv_raw(NonUniformResourceIndex(_19645)).Load<uint>(shifted(_19645, _19648 * 4 + 0)), heap_srv_raw(NonUniformResourceIndex(_19645)).Load<uint>(shifted(_19645, (_19648 + 1u) * 4 + 0))));
                                                                     uint _19662 = ((asuint(_19655.x) << 4u) & 2097136u) | 12u;
@@ -3351,7 +3352,7 @@ void comp_main()
                                                                     uint _19729 = _19695 + (254u & (_19670 >> 13u));
                                                                     uint _19740 = asuint(asfloat(heap_srv_raw(NonUniformResourceIndex(_19645)).Load<uint>(shifted(_19645, (min((2147483644u & _19729), 2147483584u) >> 2u) * 4 + 0))));
                                                                     uint _19746 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_19474 + 16u) >> 2u) * 4 + 0)))) << 5u;
-                                                                    uint _19750 = (min((_19746 >> 5u), TITLE_LIMIT));
+                                                                    uint _19750 = (title_view_slot((_19746 >> 5u), view_shifts));
                                                                     uint _19755 = (_17096 && (_19331 && (1u == (1u & (_19729 >> 1u))))) ? (_19740 >> 16u) : (65535u & _19740);
                                                                     bool _19758 = _17096 && (_19331 && (1u == (1u & (asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_19474 + 4u) >> 2u) * 4 + 0)))) >> 6u))));
                                                                     uint _19759 = _19758 ? _19755 : _19715;
@@ -3492,7 +3493,7 @@ void comp_main()
                                                                     {
                                                                         uint _19975 = _19970;
                                                                         uint _19981_dummy_parameter;
-                                                                        uint2 _19981 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_19975 >> 5u), TITLE_LIMIT)))), 0u, _19981_dummy_parameter);
+                                                                        uint2 _19981 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_19975 >> 5u), view_shifts)))), 0u, _19981_dummy_parameter);
                                                                         uint _19984 = _19981.x - 1u;
                                                                         _19974 = ((_19984 << 30u) >> 30u) | ((((_19984 >> 2u) & 16383u) | ((_19981.y - 1u) << 14u)) << 2u);
                                                                     }
@@ -3501,7 +3502,7 @@ void comp_main()
                                                                     {
                                                                         uint _20001 = _19970;
                                                                         uint _20007_dummy_parameter;
-                                                                        uint2 _20007 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_20001 >> 5u), TITLE_LIMIT)))), 0u, _20007_dummy_parameter);
+                                                                        uint2 _20007 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_20001 >> 5u), view_shifts)))), 0u, _20007_dummy_parameter);
                                                                         _20017 = (((((_20007.x - 1u) >> 2u) & 16383u) | ((_20007.y - 1u) << 14u)) >> 14u) & 65535u;
                                                                     }
                                                                     uint _20034;
@@ -3509,7 +3510,7 @@ void comp_main()
                                                                     {
                                                                         uint _20023 = _19970;
                                                                         uint _20029;
-                                                                        spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_20023 >> 5u), TITLE_LIMIT)))), 0u, _20029);
+                                                                        spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_20023 >> 5u), view_shifts)))), 0u, _20029);
                                                                         _20034 = ((2415923116u | ((_20029 - 1u) << 16u)) >> 12u) & 15u;
                                                                     }
                                                                     uint _20037 = _20034 & 31u;
@@ -3523,7 +3524,7 @@ void comp_main()
                                                                     precise float _20063 = (-5.0f) + _20062;
                                                                     float _20068 = max(0.0f, _20063);
                                                                     bool _20078 = _17096 && (_19331 && (3u == (7u & asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_19474 >> 2u) * 4 + 0)))))));
-                                                                    float4 _20087 = heap_tex2d(NonUniformResourceIndex((min((_19970 >> 5u), TITLE_LIMIT)))).SampleLevel(_70, float2(_19963, _19965), asfloat(_20078 ? 1077936128u : asuint(min(_20060, _20068))));
+                                                                    float4 _20087 = heap_tex2d(NonUniformResourceIndex((title_view_slot((_19970 >> 5u), view_shifts)))).SampleLevel(_70, float2(_19963, _19965), asfloat(_20078 ? 1077936128u : asuint(min(_20060, _20068))));
                                                                     float _20089 = _20087.w;
                                                                     bool _20095 = _17096 && (_19331 && (0.100000001490116119384765625f <= _20089));
                                                                     _20098 = _20095 ? _17129 : ((_20078 ? _16854 : 1u) + _17129);
@@ -3803,7 +3804,7 @@ void comp_main()
                                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                                LARP_RAY_QUERY(RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq;
                                                                 rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
                                                                 while (rq.Proceed())
                                                                 {
@@ -4026,7 +4027,7 @@ void comp_main()
                                                                                 }
                                                                                 precise float _22664 = 1.0f - _22113;
                                                                                 precise float _22666 = _22664 - _22105;
-                                                                                uint _22668 = (min(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_22497 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT));
+                                                                                uint _22668 = (title_view_slot(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_22497 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), view_shifts));
                                                                                 uint _22671 = 0u >> 2u;
                                                                                 float2 _22678 = asfloat(uint2(heap_srv_raw(NonUniformResourceIndex(_22668)).Load<uint>(shifted(_22668, _22671 * 4 + 0)), heap_srv_raw(NonUniformResourceIndex(_22668)).Load<uint>(shifted(_22668, (_22671 + 1u) * 4 + 0))));
                                                                                 uint _22685 = ((asuint(_22678.x) << 4u) & 2097136u) | 12u;
@@ -4042,7 +4043,7 @@ void comp_main()
                                                                                 uint _22752 = _22718 + (254u & (_22693 >> 13u));
                                                                                 uint _22763 = asuint(asfloat(heap_srv_raw(NonUniformResourceIndex(_22668)).Load<uint>(shifted(_22668, (min((2147483644u & _22752), 2147483584u) >> 2u) * 4 + 0))));
                                                                                 uint _22769 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_22497 + 16u) >> 2u) * 4 + 0)))) << 5u;
-                                                                                uint _22773 = (min((_22769 >> 5u), TITLE_LIMIT));
+                                                                                uint _22773 = (title_view_slot((_22769 >> 5u), view_shifts));
                                                                                 uint _22778 = (_17096 && (_22354 && (1u == (1u & (_22752 >> 1u))))) ? (_22763 >> 16u) : (65535u & _22763);
                                                                                 bool _22781 = _17096 && (_22354 && (1u == (1u & (asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_22497 + 4u) >> 2u) * 4 + 0)))) >> 6u))));
                                                                                 uint _22782 = _22781 ? _22778 : _22738;
@@ -4183,7 +4184,7 @@ void comp_main()
                                                                                 {
                                                                                     uint _22998 = _22993;
                                                                                     uint _23004_dummy_parameter;
-                                                                                    uint2 _23004 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_22998 >> 5u), TITLE_LIMIT)))), 0u, _23004_dummy_parameter);
+                                                                                    uint2 _23004 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_22998 >> 5u), view_shifts)))), 0u, _23004_dummy_parameter);
                                                                                     uint _23007 = _23004.x - 1u;
                                                                                     _22997 = ((_23007 << 30u) >> 30u) | ((((_23007 >> 2u) & 16383u) | ((_23004.y - 1u) << 14u)) << 2u);
                                                                                 }
@@ -4192,7 +4193,7 @@ void comp_main()
                                                                                 {
                                                                                     uint _23024 = _22993;
                                                                                     uint _23030_dummy_parameter;
-                                                                                    uint2 _23030 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_23024 >> 5u), TITLE_LIMIT)))), 0u, _23030_dummy_parameter);
+                                                                                    uint2 _23030 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_23024 >> 5u), view_shifts)))), 0u, _23030_dummy_parameter);
                                                                                     _23040 = (((((_23030.x - 1u) >> 2u) & 16383u) | ((_23030.y - 1u) << 14u)) >> 14u) & 65535u;
                                                                                 }
                                                                                 uint _23057;
@@ -4200,7 +4201,7 @@ void comp_main()
                                                                                 {
                                                                                     uint _23046 = _22993;
                                                                                     uint _23052;
-                                                                                    spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_23046 >> 5u), TITLE_LIMIT)))), 0u, _23052);
+                                                                                    spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_23046 >> 5u), view_shifts)))), 0u, _23052);
                                                                                     _23057 = ((2415923116u | ((_23052 - 1u) << 16u)) >> 12u) & 15u;
                                                                                 }
                                                                                 uint _23060 = _23057 & 31u;
@@ -4213,7 +4214,7 @@ void comp_main()
                                                                                 precise float _23086 = (-5.0f) + _23085;
                                                                                 float _23091 = max(0.0f, _23086);
                                                                                 bool _23101 = _17096 && (_22354 && (3u == (7u & asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_22497 >> 2u) * 4 + 0)))))));
-                                                                                bool _23117 = _17096 && (_22354 && (0.100000001490116119384765625f <= heap_tex2d(NonUniformResourceIndex((min((_22993 >> 5u), TITLE_LIMIT)))).SampleLevel(_70, float2(_22986, _22988), asfloat(_23101 ? 1077936128u : asuint(min(_23083, _23091)))).w));
+                                                                                bool _23117 = _17096 && (_22354 && (0.100000001490116119384765625f <= heap_tex2d(NonUniformResourceIndex((title_view_slot((_22993 >> 5u), view_shifts)))).SampleLevel(_70, float2(_22986, _22988), asfloat(_23101 ? 1077936128u : asuint(min(_23083, _23091)))).w));
                                                                                 _23120 = _23117 ? _20348 : ((_23101 ? _16854 : 1u) + _20348);
                                                                                 _23121 = uint(_23117);
                                                                             }
@@ -5740,7 +5741,7 @@ void comp_main()
                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                LARP_RAY_QUERY(RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq;
                                                 rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
                                                 while (rq.Proceed())
                                                 {
@@ -5886,7 +5887,7 @@ void comp_main()
                                                                     }
                                                                     precise float _3356 = 1.0f - _3009;
                                                                     precise float _3358 = _3356 - _3001;
-                                                                    uint _3360 = (min(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_3165 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT));
+                                                                    uint _3360 = (title_view_slot(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_3165 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), view_shifts));
                                                                     uint _3363 = 0u >> 2u;
                                                                     float2 _3370 = asfloat(uint2(heap_srv_raw(NonUniformResourceIndex(_3360)).Load<uint>(shifted(_3360, _3363 * 4 + 0)), heap_srv_raw(NonUniformResourceIndex(_3360)).Load<uint>(shifted(_3360, (_3363 + 1u) * 4 + 0))));
                                                                     uint _3378 = ((asuint(_3370.x) << 4u) & 2097136u) | 12u;
@@ -5902,7 +5903,7 @@ void comp_main()
                                                                     uint _3449 = _3414 + (254u & (_3386 >> 13u));
                                                                     uint _3460 = asuint(asfloat(heap_srv_raw(NonUniformResourceIndex(_3360)).Load<uint>(shifted(_3360, (min((2147483644u & _3449), 2147483584u) >> 2u) * 4 + 0))));
                                                                     uint _3466 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_3165 + 16u) >> 2u) * 4 + 0)))) << 5u;
-                                                                    uint _3470 = (min((_3466 >> 5u), TITLE_LIMIT));
+                                                                    uint _3470 = (title_view_slot((_3466 >> 5u), view_shifts));
                                                                     uint _3475 = (_1166 && (_3187 ? false : (1u == (1u & (_3449 >> 1u))))) ? (_3460 >> 16u) : (65535u & _3460);
                                                                     bool _3478 = _1166 && (_3187 ? false : (1u == (1u & (asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_3165 + 4u) >> 2u) * 4 + 0)))) >> 6u))));
                                                                     uint _3479 = _3478 ? _3475 : _3435;
@@ -6044,7 +6045,7 @@ void comp_main()
                                                                     {
                                                                         uint _3699 = _3694;
                                                                         uint _3705_dummy_parameter;
-                                                                        uint2 _3705 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_3699 >> 5u), TITLE_LIMIT)))), 0u, _3705_dummy_parameter);
+                                                                        uint2 _3705 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_3699 >> 5u), view_shifts)))), 0u, _3705_dummy_parameter);
                                                                         uint _3708 = _3705.x - 1u;
                                                                         _3698 = ((_3708 << 30u) >> 30u) | ((((_3708 >> 2u) & 16383u) | ((_3705.y - 1u) << 14u)) << 2u);
                                                                     }
@@ -6053,7 +6054,7 @@ void comp_main()
                                                                     {
                                                                         uint _3726 = _3694;
                                                                         uint _3732_dummy_parameter;
-                                                                        uint2 _3732 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_3726 >> 5u), TITLE_LIMIT)))), 0u, _3732_dummy_parameter);
+                                                                        uint2 _3732 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_3726 >> 5u), view_shifts)))), 0u, _3732_dummy_parameter);
                                                                         _3742 = (((((_3732.x - 1u) >> 2u) & 16383u) | ((_3732.y - 1u) << 14u)) >> 14u) & 65535u;
                                                                     }
                                                                     uint _3760;
@@ -6061,7 +6062,7 @@ void comp_main()
                                                                     {
                                                                         uint _3748 = _3694;
                                                                         uint _3754;
-                                                                        spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_3748 >> 5u), TITLE_LIMIT)))), 0u, _3754);
+                                                                        spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_3748 >> 5u), view_shifts)))), 0u, _3754);
                                                                         _3760 = ((2415923116u | ((_3754 - 1u) << 16u)) >> 12u) & 15u;
                                                                     }
                                                                     uint _3763 = _3760 & 31u;
@@ -6073,7 +6074,7 @@ void comp_main()
                                                                     precise float _3783 = 7.0f + log2(_3776);
                                                                     float _3789 = max(0.0f, _3780);
                                                                     float _3794 = max(0.0f, _3783);
-                                                                    float4 _3809 = heap_tex2d(NonUniformResourceIndex((min((_3694 >> 5u), TITLE_LIMIT)))).SampleLevel(_70, float2(_3688, _3690), min(_3794, _3789));
+                                                                    float4 _3809 = heap_tex2d(NonUniformResourceIndex((title_view_slot((_3694 >> 5u), view_shifts)))).SampleLevel(_70, float2(_3688, _3690), min(_3794, _3789));
                                                                     float _3811 = _3809.w;
                                                                     _33020 = _1203 + uint(_1166 && (_3187 ? false : (!(_3811 >= _3244))));
                                                                     _33021 = (_1166 && (_3187 ? false : (_3811 >= _3244))) ? 4294967295u : 0u;
@@ -7599,7 +7600,7 @@ void comp_main()
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                    LARP_RAY_QUERY(RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq;
                                                     rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
                                                     while (rq.Proceed())
                                                     {
@@ -7754,7 +7755,7 @@ void comp_main()
                                                                         }
                                                                         precise float _7657 = 1.0f - _7313;
                                                                         precise float _7659 = _7657 - _7305;
-                                                                        uint _7661 = (min(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_7469 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT));
+                                                                        uint _7661 = (title_view_slot(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_7469 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), view_shifts));
                                                                         uint _7664 = 0u >> 2u;
                                                                         float2 _7671 = asfloat(uint2(heap_srv_raw(NonUniformResourceIndex(_7661)).Load<uint>(shifted(_7661, _7664 * 4 + 0)), heap_srv_raw(NonUniformResourceIndex(_7661)).Load<uint>(shifted(_7661, (_7664 + 1u) * 4 + 0))));
                                                                         uint _7678 = ((asuint(_7671.x) << 4u) & 2097136u) | 12u;
@@ -7771,7 +7772,7 @@ void comp_main()
                                                                         uint _7756 = asuint(asfloat(heap_srv_raw(NonUniformResourceIndex(_7661)).Load<uint>(shifted(_7661, (min((2147483644u & _7745), 2147483584u) >> 2u) * 4 + 0))));
                                                                         uint _7760 = _7756 >> 16u;
                                                                         uint _7762 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_7469 + 16u) >> 2u) * 4 + 0)))) << 5u;
-                                                                        uint _7766 = (min((_7762 >> 5u), TITLE_LIMIT));
+                                                                        uint _7766 = (title_view_slot((_7762 >> 5u), view_shifts));
                                                                         uint _7771 = (_5507 && (_7489 ? false : (1u == (1u & (_7745 >> 1u))))) ? _7760 : (65535u & _7756);
                                                                         bool _7774 = _5507 && (_7489 ? false : (1u == (1u & (asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_7469 + 4u) >> 2u) * 4 + 0)))) >> 6u))));
                                                                         uint _7775 = _7774 ? _7771 : _7731;
@@ -7915,7 +7916,7 @@ void comp_main()
                                                                         {
                                                                             uint _7994 = _7989;
                                                                             uint _8000_dummy_parameter;
-                                                                            uint2 _8000 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_7994 >> 5u), TITLE_LIMIT)))), 0u, _8000_dummy_parameter);
+                                                                            uint2 _8000 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_7994 >> 5u), view_shifts)))), 0u, _8000_dummy_parameter);
                                                                             uint _8003 = _8000.x - 1u;
                                                                             _7993 = ((_8003 << 30u) >> 30u) | ((((_8003 >> 2u) & 16383u) | ((_8000.y - 1u) << 14u)) << 2u);
                                                                         }
@@ -7924,7 +7925,7 @@ void comp_main()
                                                                         {
                                                                             uint _8020 = _7989;
                                                                             uint _8026_dummy_parameter;
-                                                                            uint2 _8026 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_8020 >> 5u), TITLE_LIMIT)))), 0u, _8026_dummy_parameter);
+                                                                            uint2 _8026 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_8020 >> 5u), view_shifts)))), 0u, _8026_dummy_parameter);
                                                                             _8036 = (((((_8026.x - 1u) >> 2u) & 16383u) | ((_8026.y - 1u) << 14u)) >> 14u) & 65535u;
                                                                         }
                                                                         uint _8053;
@@ -7932,7 +7933,7 @@ void comp_main()
                                                                         {
                                                                             uint _8042 = _7989;
                                                                             uint _8048;
-                                                                            spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_8042 >> 5u), TITLE_LIMIT)))), 0u, _8048);
+                                                                            spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_8042 >> 5u), view_shifts)))), 0u, _8048);
                                                                             _8053 = ((2415923116u | ((_8048 - 1u) << 16u)) >> 12u) & 15u;
                                                                         }
                                                                         uint _8056 = _8053 & 31u;
@@ -7944,7 +7945,7 @@ void comp_main()
                                                                         precise float _8075 = 7.0f + log2(_8069);
                                                                         float _8080 = max(0.0f, _8073);
                                                                         float _8085 = max(0.0f, _8075);
-                                                                        float4 _8099 = heap_tex2d(NonUniformResourceIndex((min((_7989 >> 5u), TITLE_LIMIT)))).SampleLevel(_70, float2(_7983, _7986), min(_8085, _8080));
+                                                                        float4 _8099 = heap_tex2d(NonUniformResourceIndex((title_view_slot((_7989 >> 5u), view_shifts)))).SampleLevel(_70, float2(_7983, _7986), min(_8085, _8080));
                                                                         float _8101 = _8099.w;
                                                                         _32697 = _5524;
                                                                         _32698 = asuint(_7983);
@@ -8394,7 +8395,7 @@ void comp_main()
                                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                                                                LARP_RAY_QUERY(RAY_FLAG_CULL_BACK_FACING_TRIANGLES) rq;
                                                                 rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _742, rq_ray);
                                                                 while (rq.Proceed())
                                                                 {
@@ -8534,7 +8535,7 @@ void comp_main()
                                                                                     }
                                                                                     precise float _10690 = 1.0f - _10348;
                                                                                     precise float _10692 = _10690 - _10340;
-                                                                                    uint _10694 = (min(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_10502 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT));
+                                                                                    uint _10694 = (title_view_slot(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_10502 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), view_shifts));
                                                                                     uint _10697 = 0u >> 2u;
                                                                                     float2 _10704 = asfloat(uint2(heap_srv_raw(NonUniformResourceIndex(_10694)).Load<uint>(shifted(_10694, _10697 * 4 + 0)), heap_srv_raw(NonUniformResourceIndex(_10694)).Load<uint>(shifted(_10694, (_10697 + 1u) * 4 + 0))));
                                                                                     uint _10711 = ((asuint(_10704.x) << 4u) & 2097136u) | 12u;
@@ -8550,7 +8551,7 @@ void comp_main()
                                                                                     uint _10778 = _10744 + (254u & (_10719 >> 13u));
                                                                                     uint _10789 = asuint(asfloat(heap_srv_raw(NonUniformResourceIndex(_10694)).Load<uint>(shifted(_10694, (min((2147483644u & _10778), 2147483584u) >> 2u) * 4 + 0))));
                                                                                     uint _10795 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_10502 + 16u) >> 2u) * 4 + 0)))) << 5u;
-                                                                                    uint _10799 = (min((_10795 >> 5u), TITLE_LIMIT));
+                                                                                    uint _10799 = (title_view_slot((_10795 >> 5u), view_shifts));
                                                                                     uint _10804 = (_5507 && (_10522 ? false : (1u == (1u & (_10778 >> 1u))))) ? (_10789 >> 16u) : (65535u & _10789);
                                                                                     bool _10807 = _5507 && (_10522 ? false : (1u == (1u & (asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_10502 + 4u) >> 2u) * 4 + 0)))) >> 6u))));
                                                                                     uint _10808 = _10807 ? _10804 : _10764;
@@ -8691,7 +8692,7 @@ void comp_main()
                                                                                     {
                                                                                         uint _11025 = _11020;
                                                                                         uint _11031_dummy_parameter;
-                                                                                        uint2 _11031 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_11025 >> 5u), TITLE_LIMIT)))), 0u, _11031_dummy_parameter);
+                                                                                        uint2 _11031 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_11025 >> 5u), view_shifts)))), 0u, _11031_dummy_parameter);
                                                                                         uint _11034 = _11031.x - 1u;
                                                                                         _11024 = ((_11034 << 30u) >> 30u) | ((((_11034 >> 2u) & 16383u) | ((_11031.y - 1u) << 14u)) << 2u);
                                                                                     }
@@ -8700,7 +8701,7 @@ void comp_main()
                                                                                     {
                                                                                         uint _11051 = _11020;
                                                                                         uint _11057_dummy_parameter;
-                                                                                        uint2 _11057 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_11051 >> 5u), TITLE_LIMIT)))), 0u, _11057_dummy_parameter);
+                                                                                        uint2 _11057 = spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_11051 >> 5u), view_shifts)))), 0u, _11057_dummy_parameter);
                                                                                         _11067 = (((((_11057.x - 1u) >> 2u) & 16383u) | ((_11057.y - 1u) << 14u)) >> 14u) & 65535u;
                                                                                     }
                                                                                     uint _11084;
@@ -8708,7 +8709,7 @@ void comp_main()
                                                                                     {
                                                                                         uint _11073 = _11020;
                                                                                         uint _11079;
-                                                                                        spvTextureSize(heap_tex2d(NonUniformResourceIndex((min((_11073 >> 5u), TITLE_LIMIT)))), 0u, _11079);
+                                                                                        spvTextureSize(heap_tex2d(NonUniformResourceIndex((title_view_slot((_11073 >> 5u), view_shifts)))), 0u, _11079);
                                                                                         _11084 = ((2415923116u | ((_11079 - 1u) << 16u)) >> 12u) & 15u;
                                                                                     }
                                                                                     uint _11087 = _11084 & 31u;
@@ -8720,7 +8721,7 @@ void comp_main()
                                                                                     precise float _11106 = 7.0f + log2(_11100);
                                                                                     float _11111 = max(0.0f, _11104);
                                                                                     float _11116 = max(0.0f, _11106);
-                                                                                    float4 _11130 = heap_tex2d(NonUniformResourceIndex((min((_11020 >> 5u), TITLE_LIMIT)))).SampleLevel(_70, float2(_11014, _11016), min(_11116, _11111));
+                                                                                    float4 _11130 = heap_tex2d(NonUniformResourceIndex((title_view_slot((_11020 >> 5u), view_shifts)))).SampleLevel(_70, float2(_11014, _11016), min(_11116, _11111));
                                                                                     float _11132 = _11130.w;
                                                                                     _32565 = _8585 + uint(_5507 && (_10522 ? false : (!(_11132 >= _10578))));
                                                                                     _32566 = (_5507 && (_10522 ? false : (_11132 >= _10578))) ? 4294967295u : 0u;
@@ -11274,7 +11275,7 @@ void comp_main()
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq;
+                                                    LARP_RAY_QUERY(RAY_FLAG_FORCE_NON_OPAQUE) rq;
                                                     rq.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
                                                     while (rq.Proceed())
                                                     {
@@ -11505,7 +11506,7 @@ void comp_main()
                                             uint _28601;
                                             if (_28491)
                                             {
-                                                uint _28493 = (min((_28490 >> 5u), TITLE_LIMIT));
+                                                uint _28493 = (title_view_slot((_28490 >> 5u), view_shifts));
                                                 uint _28496 = 0u >> 2u;
                                                 float2 _28503 = asfloat(uint2(heap_srv_raw(NonUniformResourceIndex(_28493)).Load<uint>(shifted(_28493, _28496 * 4 + 0)), heap_srv_raw(NonUniformResourceIndex(_28493)).Load<uint>(shifted(_28493, (_28496 + 1u) * 4 + 0))));
                                                 uint _28510 = ((asuint(_28503.x) << 4u) & 2097136u) | 12u;
@@ -11547,12 +11548,12 @@ void comp_main()
                                             else
                                             {
                                                 uint _28605 = (2147483647u & _28598) + ((_24479 << 1u) + _24479);
-                                                uint _28607 = (min((_28597 >> 5u), TITLE_LIMIT));
+                                                uint _28607 = (title_view_slot((_28597 >> 5u), view_shifts));
                                                 _28624 = asuint(heap_buf(NonUniformResourceIndex(_28607)).Load(min((2u + _28605), 134217727u)).x);
                                                 _28625 = asuint(heap_buf(NonUniformResourceIndex(_28607)).Load(min((1u + _28605), 134217727u)).x);
                                                 _28626 = asuint(heap_buf(NonUniformResourceIndex(_28607)).Load(min(_28605, 134217727u)).x);
                                             }
-                                            uint _28632 = (min(((_28379 << 5u) >> 5u), TITLE_LIMIT));
+                                            uint _28632 = (title_view_slot(((_28379 << 5u) >> 5u), view_shifts));
                                             uint _28638 = asuint(heap_buf(NonUniformResourceIndex(_28632)).Load(min((1u + ((_28626 + _28483) * _28485)), 134217727u)).x);
                                             uint _28641 = _28638 >> 9u;
                                             uint _28642 = _28638 >> 18u;

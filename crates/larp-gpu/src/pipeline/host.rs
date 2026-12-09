@@ -557,6 +557,7 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    pub(crate) mesh_fallback: Option<MeshFallback>,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -585,6 +586,23 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+}
+
+pub(crate) struct MeshFallback {
+    pub(crate) compute: Box<HostPipeline>,
+    pub(crate) source: Arc<Shader>,
+    pub(crate) inline_pipeline: Arc<std::sync::OnceLock<Option<HostPipeline>>>,
+    pub(crate) output: larp_shader::emit::MeshOutput,
+    pub(crate) batch_signatures: std::sync::OnceLock<Option<[ID3D12CommandSignature; 2]>>,
+    pub(crate) inline_batch_signatures: std::sync::OnceLock<Option<[ID3D12CommandSignature; 2]>>,
+    pub(crate) indexed_signature: std::sync::OnceLock<Option<ID3D12CommandSignature>>,
+    pub(crate) preserves_primitive_ids: bool,
+    pub(crate) split: Option<Box<SplitMesh>>,
+}
+
+pub(crate) struct SplitMesh {
+    pub(crate) indices: HostPipeline,
+    pub(crate) graphics: HostPipeline,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -640,6 +658,65 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    fn compute_mesh(
+        mesh: &Arc<Shader>,
+        pixel: Option<&Arc<Shader>>,
+        state: &GraphicsState,
+        quad: bool,
+    ) -> Option<Self> {
+        let shaders = mesh.mesh_shaders()?;
+        let compute = Self::new(std::slice::from_ref(&shaders.compute), None, false)?;
+        let mut stages = vec![shaders.vertex.clone()];
+        stages.extend(pixel.cloned());
+        let state = GraphicsState {
+            blend: state.blend,
+            sample_mask: state.sample_mask,
+            rasterizer: state.rasterizer,
+            depth: state.depth,
+            depth_bounds: state.depth_bounds,
+            inputs: Vec::new(),
+            names: Vec::new(),
+            strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            targets: state.targets,
+            depth_format: state.depth_format,
+            samples: state.samples,
+        };
+        let mut graphics = Self::new(&stages, Some(&state), quad)?;
+        graphics.mesh = true;
+        let split = pixel.filter(|p| p.translated().is_some_and(|t| {
+            !t.replaced && !t.stores && !t.stores_images && !t.stores_by_address
+        })).and_then(|pixel| {
+            static SELECTION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            let selection = SELECTION.get_or_init(|| std::env::var("LARP_MESH_SPLIT").ok());
+            let selected = match selection.as_deref() {
+                // This one family was compared on the saved full-frame replay.
+                // Keep every other experimental split opt-in until it is audited.
+                None => mesh.hash.eq_ignore_ascii_case("fd08d25a8c755b78"),
+                Some(selection) => selection.trim() == "1" || selection.split(',')
+                    .any(|hash| hash.trim().eq_ignore_ascii_case(&mesh.hash)),
+            };
+            if !selected && !crate::mesh_ab::wants(&mesh.hash) {
+                return None;
+            }
+            let [indices, vertex] = mesh.split_mesh()?;
+            let indices = Self::new(std::slice::from_ref(indices), None, false)?;
+            let graphics = Self::new(&[vertex.clone(), pixel.clone()], Some(&state), quad)?;
+            Some(Box::new(SplitMesh { indices, graphics }))
+        });
+        graphics.mesh_fallback = Some(MeshFallback {
+            compute: Box::new(compute), output: shaders.output, batch_signatures: Default::default(),
+            source: mesh.clone(), inline_pipeline: shaders.inline_pipeline.clone(),
+            indexed_signature: Default::default(), inline_batch_signatures: Default::default(),
+            split,
+            preserves_primitive_ids: pixel.is_some_and(|p| {
+                let semantic = b"SV_PrimitiveID";
+                p.container.windows(semantic.len()).any(|name| name.eq_ignore_ascii_case(semantic))
+            }),
+        });
+        Some(graphics)
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
@@ -664,6 +741,11 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
+        if let Some(mesh) = mesh
+            && !host()?.mesh_shaders()
+        {
+            return Self::compute_mesh(mesh, find("pixel"), g?, quad);
+        }
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
         }
@@ -686,9 +768,6 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
-        }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
@@ -716,7 +795,8 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed)
+                    && !(translated.replaced && crate::shader_replace::selects_no_rt(&shader.hash, shader.stage)),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 plan: Plan::of(translated),
@@ -767,6 +847,8 @@ impl HostPipeline {
                     let tabled = if uav {
                         !(slot == larp_shader::emit::SLOT_FAULTS
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+                            || slot == larp_shader::emit::SLOT_MESH_OUTPUT
+                            || slot == larp_shader::emit::SLOT_MESH_INDICES
                             || crate::rt::is_positions_slot(slot))
                     } else {
                         kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
@@ -887,6 +969,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                mesh_fallback: None,
                 pso,
                 root,
                 stages: bound,
@@ -944,6 +1027,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                mesh_fallback: None,
                 pso,
                 root,
                 stages: bound,
@@ -963,11 +1047,58 @@ impl HostPipeline {
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
+        let pixel = stages.get(1).and_then(|&(shader, _, quad)| {
+            translation(shader, quad).map(|p| (shader, quad, p))
+        });
+        let mut triangle_gs = None;
+        let mut pixel_code = code(1);
+        let mut portable_pixel = None;
+        if let Some((shader, quad, original)) = pixel
+            && larp_shader::emit::triangle::needs_barycentrics(&original.host.dxil)
+            && crate::host::barycentrics_supported(&host.device) != Some(true)
+        {
+            if original.replaced {
+                return refuse("portable barycentrics cannot link a replacement pixel shader", shaders);
+            }
+            let alternate = crate::shader_cache::triangle_pixel(&shader.container, quad)
+                .inspect_err(|error| tracing::warn!(%error, ?shaders, "portable pixel shader: refused"))
+                .ok()?;
+            let old = &original.host;
+            if old.user_data != alternate.user_data
+                || old.samplers != alternate.samplers
+                || old.static_samplers != alternate.static_samplers
+                || old.root_cbvs != alternate.root_cbvs
+                || old.root_srvs != alternate.root_srvs
+                || old.root_uavs != alternate.root_uavs
+                || old.root_indexed_views != alternate.root_indexed_views
+                || old.half_views != alternate.half_views
+                || old.slot_views != alternate.slot_views
+            {
+                return refuse("portable barycentrics changed pixel resource bindings", shaders);
+            }
+            triangle_gs = larp_shader::emit::triangle::triangle_inputs_gs(dxil(0), &alternate.dxil)
+                .inspect_err(|error| tracing::warn!(%error, ?shaders, "portable geometry shader: refused"))
+                .ok()?;
+            if larp_shader::emit::triangle::needs_barycentrics(&alternate.dxil) {
+                return refuse("portable pixel shader still requires native barycentrics", shaders);
+            }
+            if triangle_gs.is_some() && g.topology != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE {
+                return refuse("portable barycentrics require triangle input", shaders);
+            }
+            portable_pixel = Some(alternate);
+        }
+        if let Some(pixel) = portable_pixel.as_ref() {
+            pixel_code = D3D12_SHADER_BYTECODE {
+                pShaderBytecode: pixel.dxil.as_ptr().cast(),
+                BytecodeLength: pixel.dxil.len(),
+            };
+        }
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
+            let ps = portable_pixel.as_ref().map(|p| p.dxil.as_slice())
+                .or_else(|| pixel.map(|(_, _, t)| t.host.dxil.as_slice()));
             let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match larp_shader::emit::rect_list_gs(vs, ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -976,8 +1107,8 @@ impl HostPipeline {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
-            PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            PS: pixel_code,
+            GS: triangle_gs.as_ref().or(rect_gs.as_ref()).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -1006,9 +1137,13 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
+        let pixel_bytes = portable_pixel.as_ref().map_or_else(|| dxil(1), |p| p.dxil.as_slice());
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
-            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
+            Some(gs) => super::blobs::name(
+                if triangle_gs.is_some() { "graphics portable barycentrics" } else { "graphics rectangles" },
+                &root_blob, &[dxil(0), pixel_bytes, gs], &state,
+            ),
+            None => super::blobs::name("graphics", &root_blob, &[dxil(0), pixel_bytes], &state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -1028,12 +1163,12 @@ impl HostPipeline {
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
         let made = with_rect_fallback(
-            rect_gs.is_some(),
+            rect_gs.is_some() && triangle_gs.is_none(),
             |with_gs| {
-                if !with_gs {
+                if !with_gs && triangle_gs.is_none() {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                make(&desc, &name(triangle_gs.as_ref().or(rect_gs.as_ref().filter(|_| with_gs))))
             },
             super::blobs::passed_over,
             || {
@@ -1058,6 +1193,9 @@ impl HostPipeline {
         };
         tracing::trace!(?shaders, "host pipeline: made");
         crate::host::name(&pso, || format!("{shaders:?}"));
+        if triangle_gs.is_some() {
+            tracing::debug!(?shaders, "graphics pipeline: portable barycentrics ready");
+        }
         tracing::trace!(
             ?shaders,
             depth = ?g.depth,
@@ -1071,6 +1209,7 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            mesh_fallback: None,
             pso,
             root,
             stages: bound,

@@ -123,14 +123,32 @@ pub(crate) fn srv(
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
+    // SAFETY: the caller's view is a buffer's.
+    let view = unsafe { desc.Anonymous.Buffer };
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+        // Microsoft's by-element view encoding rejects windows past this
+        // limit on adapters without buffer byte-offset views.
+        const ELEMENT_VIEW_LIMIT: u64 = 0xffff_ffc0;
+        let end = view.FirstElement.saturating_add(u64::from(view.NumElements)).saturating_mul(element);
+        if element != 0 && end > ELEMENT_VIEW_LIMIT {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(end = format_args!("{end:#x}"),
+                "buffer view exceeds the element view limit; using a null descriptor"));
+            let mut null = *desc;
+            let mut range = view;
+            range.FirstElement = 0;
+            range.NumElements = 1;
+            null.Anonymous.Buffer = range;
+            // SAFETY: a valid null buffer view matching the original view type.
+            unsafe { device.CreateShaderResourceView(None, Some(&null), at) };
+            crate::shows::wrote(at, None, "as a null buffer view");
+            return;
+        }
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
         return;
     };
-    // SAFETY: the caller's view is a buffer's.
-    let view = unsafe { desc.Anonymous.Buffer };
     let by_bytes = Desc {
         format: desc.Format,
         dimension: BYTE_OFFSET,

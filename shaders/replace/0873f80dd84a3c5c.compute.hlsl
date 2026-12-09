@@ -67,9 +67,11 @@ cbuffer _44_46 : register(b0, space0)
 };
 
 // The host top level of structure view 0 (table at root parameter 1, dword 32; site 1).
+#ifndef LARP_NO_RT_SHADOWS
 uniform RaytracingAccelerationStructure _39 : register(t248, space1);
 // The host top level of structure view 1 (table at root parameter 1, dword 8; sites 2, 3).
 uniform RaytracingAccelerationStructure _40 : register(t249, space1);
+#endif
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -86,9 +88,11 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _50[512];
+#ifndef LARP_NO_RT_SHADOWS
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> _1226;
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1240;
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1353;
+#endif
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -418,6 +422,9 @@ void comp_main()
                     bool _1359;
                     if (((((((_1148 <= _1149) && (!(isnan(_876) || isnan(_876)))) && (!(isnan(_879) || isnan(_879)))) && (!(isnan(_880) || isnan(_880)))) && (!(isnan(_1177) || isnan(_1177)))) && (!(isnan(_1178) || isnan(_1178)))) && (!(isnan(_1179) || isnan(_1179))))
                     {
+#ifdef LARP_NO_RT_SHADOWS
+                        _1359 = false;
+#else
                         RayDesc _6ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                         // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
                         _1353.TraceRayInline(_40, 21u, 64u, _6ident);
@@ -428,6 +435,7 @@ void comp_main()
                         } while (_1356);
                         uint _1357 = _1353.CommittedStatus();
                         _1359 = _1357 == 1u;
+#endif
                     }
                     else
                     {
@@ -467,6 +475,9 @@ void comp_main()
                     bool _1234;
                     if (_1223)
                     {
+#ifdef LARP_NO_RT_SHADOWS
+                        _1234 = false;
+#else
                         RayDesc _7ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                         // Site 1 (console entry 0x6e0): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x80.
                         _1226.TraceRayInline(_39, 5u, 128u, _7ident);
@@ -477,6 +488,7 @@ void comp_main()
                         } while (_1231);
                         uint _1232 = _1226.CommittedStatus();
                         _1234 = _1232 == 1u;
+#endif
                     }
                     else
                     {
@@ -515,6 +527,9 @@ void comp_main()
                             bool _1247;
                             if (_1223)
                             {
+#ifdef LARP_NO_RT_SHADOWS
+                                _1247 = false;
+#else
                                 RayDesc _8ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                                 // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
                                 _1240.TraceRayInline(_40, 21u, 64u, _8ident);
@@ -525,6 +540,7 @@ void comp_main()
                                 } while (_1244);
                                 uint _1245 = _1240.CommittedStatus();
                                 _1247 = _1245 == 1u;
+#endif
                             }
                             else
                             {
