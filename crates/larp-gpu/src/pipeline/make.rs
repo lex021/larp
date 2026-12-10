@@ -2071,29 +2071,53 @@ fn next(worker: usize) -> Arc<Pending> {
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
 /// while the title is held at its menu ([`hold_workers_for`]): the second
 /// count, of which those past the first leave when the hold ends.
-/// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
-/// `low`, `medium`, `high`, `max` or a number.
+/// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets both counts.
+/// `LARP_PRELOAD_THREADS_MENU` can override the count while the title is held.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
-    let env_val = std::env::var("LARP_PRELOAD_THREADS")
+    let requested = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("low") => Some((logical / 4).max(1)),
-        Some("medium" | "med") => Some((logical / 2).max(2)),
-        Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
-        Some("max" | "full") => Some(logical.clamp(2, 32)),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
-        None => None,
-    };
-    let (workers, while_held) = match asked {
-        Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
-    };
+    let menu = std::env::var("LARP_PRELOAD_THREADS_MENU").ok();
+    let (workers, while_held) = preload_worker_counts(logical, ram_gib, requested.as_deref(), menu.as_deref());
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+fn parse_preload_workers(value: &str, logical: usize) -> Option<usize> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "low" => Some((logical / 4).max(1)),
+        "medium" | "med" => Some((logical / 2).max(2)),
+        "high" => Some((logical * 3 / 4).clamp(2, 24)),
+        "max" | "full" => Some(logical.clamp(2, 32)),
+        n => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn separate_preload_limits_preserve_the_steady_workers() {
+    assert_eq!(preload_worker_counts(16, Some(31), Some("2"), Some("6")), (2, 6));
+    assert_eq!(preload_worker_counts(16, Some(31), Some("6"), Some("2")), (6, 6));
+    assert_eq!(preload_worker_counts(16, Some(31), Some("2"), Some("invalid")), (2, 2));
+    assert_eq!(preload_worker_counts(16, Some(31), None, Some("maximum")), (12, 12));
+    assert_eq!(preload_worker_counts(16, Some(31), None, None), (12, 12));
+}
+
+fn preload_worker_counts(
+    logical: usize,
+    ram_gib: Option<u64>,
+    requested: Option<&str>,
+    menu: Option<&str>,
+) -> (usize, usize) {
+    let steady = requested.and_then(|value| parse_preload_workers(value, logical));
+    let held = menu.and_then(|value| parse_preload_workers(value, logical));
+    let steady_count = steady.unwrap_or_else(|| default_workers_for(logical, ram_gib));
+    let held_count = held.or(steady).unwrap_or_else(|| hold_workers_for(logical, ram_gib));
+    // Workers are created once. Keep enough workers for play even when the
+    // requested menu count is lower.
+    (steady_count, held_count.max(steady_count))
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
