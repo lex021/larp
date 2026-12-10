@@ -5354,6 +5354,43 @@ impl State {
         out
     }
 
+    /// Leave out the two far sun-shadow cascades on the emulated mesh path.
+    /// The pack's viewport test is narrowed to the observed single-layer
+    /// vertical atlas of four square cells. Array slices and light-sized
+    /// depth targets retain their draws.
+    fn skip_far_pascal_shadows(&self, list: &HostList) -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| {
+            std::env::var("LARP_SKIP_SHADOW_MESH").is_ok_and(|value| {
+                value.trim().eq_ignore_ascii_case("far") || value.trim() == "1"
+            })
+        }) || !self.target_handles.is_empty() || self.depth == 0 || list.queries().open() {
+            return false;
+        }
+        let [viewport] = self.viewports.as_slice() else {
+            return false;
+        };
+        let side = viewport.Width;
+        if side < 256.0 || viewport.Height != side || viewport.TopLeftX != 0.0
+            || (viewport.TopLeftY != side * 2.0 && viewport.TopLeftY != side * 3.0)
+        {
+            return false;
+        }
+        let Some(texture) = crate::resource::host_resource(self.depth as This) else {
+            return false;
+        };
+        // SAFETY: the bound depth texture is live.
+        let desc = unsafe { texture.GetDesc() };
+        if desc.DepthOrArraySize != 1 || desc.MipLevels != 1
+            || desc.Width as f32 != side || desc.Height as f32 != side * 4.0
+        {
+            return false;
+        }
+        static NOTED: std::sync::Once = std::sync::Once::new();
+        NOTED.call_once(|| tracing::info!("Pascal mesh: skipping far sun-shadow cascades"));
+        true
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
@@ -5375,6 +5412,9 @@ impl State {
         let translated = crate::pipeline::host_pipeline(self.pipeline as This)
             .filter(|p| p.mesh_fallback.is_some());
         let ran = if let Some(p) = translated {
+            if self.skip_far_pascal_shadows(list) {
+                return;
+            }
             let p = self.quad_pipeline(p);
             let mesh = p.mesh_fallback.as_ref().expect("compute mesh");
             crate::mesh_ab::marked(list, &mesh.source.hash, || self.draw_mesh_groups(list, p, x))
@@ -7713,6 +7753,9 @@ impl State {
         };
         if !matches_kind {
             return Err("pipeline is incompatible with the indirect command or topology");
+        }
+        if kind == MESH && p.mesh_fallback.is_some() && self.skip_far_pascal_shadows(list) {
+            return Ok(());
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
