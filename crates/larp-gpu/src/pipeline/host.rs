@@ -598,6 +598,7 @@ pub(crate) struct MeshFallback {
     pub(crate) indexed_signature: std::sync::OnceLock<Option<ID3D12CommandSignature>>,
     pub(crate) preserves_primitive_ids: bool,
     pub(crate) split: Option<Box<SplitMesh>>,
+    pub(crate) corner: Option<Box<HostPipeline>>,
 }
 
 pub(crate) struct SplitMesh {
@@ -704,7 +705,15 @@ impl HostPipeline {
             let graphics = Self::new(&[vertex.clone(), pixel.clone()], Some(&state), quad)?;
             Some(Box::new(SplitMesh { indices, graphics }))
         });
+        let corner = if !quad && crate::meshemu::enabled() {
+            let mut programs = vec![mesh.clone()];
+            programs.extend(pixel.cloned());
+            Self::new_inner(&programs, Some(&state), false, true).map(Box::new)
+        } else {
+            None
+        };
         graphics.mesh_fallback = Some(MeshFallback {
+            corner,
             compute: Box::new(compute), output: shaders.output, batch_signatures: Default::default(),
             source: mesh.clone(), inline_pipeline: shaders.inline_pipeline.clone(),
             indexed_signature: Default::default(), inline_batch_signatures: Default::default(),
@@ -721,6 +730,15 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        Self::new_inner(shaders, g, quad, false)
+    }
+
+    fn new_inner(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        proxy_mesh: bool,
+    ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -742,7 +760,8 @@ impl HostPipeline {
         }
         let mesh = find("mesh");
         if let Some(mesh) = mesh
-            && !host()?.mesh_shaders()
+            && !proxy_mesh
+            && (!host()?.mesh_shaders() || crate::meshemu::enabled())
         {
             return Self::compute_mesh(mesh, find("pixel"), g?, quad);
         }

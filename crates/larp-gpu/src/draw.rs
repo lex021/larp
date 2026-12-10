@@ -366,6 +366,7 @@ pub(crate) struct State {
     hud_radar_group: u8,
     pipeline: usize,
     mesh_windows: Vec<MeshArgumentWindow>,
+    corner_batch: Option<crate::meshemu::Batch>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -2529,6 +2530,7 @@ impl State {
             hud_radar_group,
             pipeline,
             mesh_windows,
+            corner_batch,
             heaps,
             graphics,
             compute,
@@ -2590,6 +2592,7 @@ impl State {
         *hud_radar_group = 0;
         *pipeline = 0;
         mesh_windows.clear();
+        *corner_batch = None;
         *heaps = [0; 2];
         graphics.reuse();
         compute.reuse();
@@ -2659,6 +2662,7 @@ impl State {
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
     /// `allocate_upload`).
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
+        self.corner_batch = None;
         if len > 0 {
             self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
         }
@@ -3534,6 +3538,9 @@ impl State {
         mesh_output: Option<(u64, Option<u64>)>,
     ) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        if self.corner_batch.is_some() && (compute || pipeline_may_write(p)) {
+            self.corner_batch = None;
+        }
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
@@ -5700,6 +5707,56 @@ impl State {
         drawn
     }
 
+    fn draw_pascal_corner(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+    ) -> Option<()> {
+        if list.queries().open() || self.quad_pipeline(p).quad_stage || pipeline_may_write(p) {
+            return None;
+        }
+        let corner = p.mesh_fallback.as_ref()?.corner.as_deref()?;
+        if pipeline_may_write(corner) {
+            return None;
+        }
+        let vertices = crate::meshemu::corner(&corner.pso);
+        if vertices == 0 {
+            return None;
+        }
+        let draw = host_signature(0, crate::meshemu::SLOT)?;
+        let offset = args.offset(address);
+        let previous = self.corner_batch.as_mut().filter(|batch| batch.valid(list))
+            .and_then(|batch| batch.place(args.id(), offset, vertices).map(|at| (batch.scratch.clone(), at)));
+        let (scratch, at) = if let Some(previous) = previous {
+            previous
+        } else {
+            self.corner_batch = None;
+            let mut batch = crate::meshemu::Batch::open(list, args)?;
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            let at = batch.place(args.id(), offset, vertices)?;
+            let scratch = batch.scratch.clone();
+            self.corner_batch = Some(batch);
+            (scratch, at)
+        };
+        if !self.bind(list, corner, false) {
+            return None;
+        }
+        self.targets_used(list);
+        // SAFETY: the proxy swaps in its corner vertex PSO for this draw;
+        // the converted arguments belong to this list and are ready before it.
+        unsafe { list.list.ExecuteIndirect(&draw, 1, &scratch, at, None, 0) };
+        let n = crate::meshemu::DRAWN.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(draws = n, "Pascal corner: recorded indirect mesh draws");
+        }
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        self.queried(list, true);
+        Some(())
+    }
+
     fn mesh_window_arguments(
         &mut self,
         list: &HostList,
@@ -7717,6 +7774,7 @@ impl State {
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
         if kind != MESH || max != 1 || count.is_some() {
+            self.corner_batch = None;
             self.mesh_windows.clear();
         }
         // (done: nothing of it exists)
@@ -7778,6 +7836,12 @@ impl State {
             if let Some((count, address)) = &counter {
                 count.refresh(list, *address, 4, Ask::sized(Who::Indirect, 4));
             }
+            if max == 1 && count.is_none() && stride >= 12
+                && self.draw_pascal_corner(list, p, &args, arguments).is_some()
+            {
+                return Ok(());
+            }
+            self.corner_batch = None;
             let p = self.quad_pipeline(p);
             let mesh = p.mesh_fallback.as_ref().expect("compute mesh");
             let result = crate::mesh_ab::marked(list, &mesh.source.hash, || self.draw_mesh_indirect(
@@ -8031,6 +8095,13 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     let signature = host_signature_made(kind, stride)?;
     MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
     Some(signature)
+}
+
+fn pipeline_may_write(p: &HostPipeline) -> bool {
+    p.stages.iter().any(|stage| {
+        let t = stage.translated();
+        t.replaced || t.stores || t.stores_images || t.stores_by_address
+    })
 }
 
 fn mesh_batch_signatures(p: &HostPipeline, compute: &HostPipeline, indexed: bool) -> Option<[ID3D12CommandSignature; 2]> {
