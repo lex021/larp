@@ -2828,15 +2828,7 @@ mod tests {
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
-        let shader = Arc::new(Shader {
-            stage,
-            hash: name.to_owned(),
-            container: Default::default(),
-            translated: OnceLock::new(),
-            quad: OnceLock::new(),
-            mesh: OnceLock::new(),
-        });
-        Arc::new(Pending::new(vec![shader], None))
+        Arc::new(Pending::new(vec![shader(stage, name)], None))
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
@@ -2865,6 +2857,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            mesh: OnceLock::new(),
         })
     }
 
