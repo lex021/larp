@@ -11,9 +11,11 @@ use windows::core::{Interface, s};
 
 use crate::host::{HostList, host};
 
+mod jobs;
 mod lookup;
 
-use lookup::{JobKey, JobLookup};
+pub(crate) use jobs::{JOBS, SLOT};
+use jobs::{DISPATCH_OFFSET, HEADER, HeaderUpdate, JobQueue, Request, TABLE};
 
 /// The patch's module: the `d3d12.dll` beside the exe, by its full path
 /// (the patch loads Windows' own `d3d12.dll` too, under the same name).
@@ -152,13 +154,6 @@ pub(crate) fn report_scale_sample() {
     );
 }
 
-/// The jobs of one pass.
-pub(crate) const JOBS: u32 = 256;
-/// The bytes of its table in upload memory: the count, 12 bytes of
-/// nothing, then 16 a job.
-const TABLE: u64 = 16 + 16 * JOBS as u64;
-/// The bytes of a converted record's place: one draw record.
-pub(crate) const SLOT: u32 = 16;
 /// The host copies one pass can read.
 const SOURCES: usize = 4;
 
@@ -169,43 +164,7 @@ const SOURCES: usize = 4;
 /// clamp makes it (`crate::indirect`). Mesh dispatches of the console's are
 /// one-dimensional. Written for both compilers `D3DCompile` may be (no
 /// byte-address methods, no embedded root signature).
-const SOURCE: &str = r#"
-StructuredBuffer<uint> src0 : register(t0);
-StructuredBuffer<uint> src1 : register(t1);
-StructuredBuffer<uint> src2 : register(t2);
-StructuredBuffer<uint> src3 : register(t3);
-StructuredBuffer<uint> jobs : register(t4);
-RWStructuredBuffer<uint> dst : register(u0);
-uint load(uint source, uint at) {
-    if (source == 0) return src0[at];
-    if (source == 1) return src1[at];
-    if (source == 2) return src2[at];
-    return src3[at];
-}
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint count = jobs[0];
-    if (id.x >= count) {
-        return;
-    }
-    uint at = 4u + id.x * 4u;
-    uint source = jobs[at];
-    uint word = jobs[at + 1u];
-    uint place = jobs[at + 2u];
-    uint vertices = jobs[at + 3u];
-    uint x = load(source, word);
-    uint y = load(source, word + 1u);
-    uint z = load(source, word + 2u);
-    if (x > 65535u) {
-        x = 0;
-    }
-    uint groups = x * min(y, 1u) * min(z, 1u);
-    dst[place] = groups == 0 ? 0 : vertices;
-    dst[place + 1u] = groups;
-    dst[place + 2u] = 0;
-    dst[place + 3u] = 0;
-}
-"#;
+const SOURCE: &str = include_str!("meshemu/convert_batch.hlsl");
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -341,38 +300,7 @@ pub(crate) fn note(conversion: Conversion, max: u32) {
     }
 }
 
-const DIRECT_SOURCE: &str = r#"
-cbuffer Layout : register(b0) {
-    uint first_word;
-    uint stride_words;
-    uint count_word;
-    uint maximum;
-    uint vertices;
-    uint has_counter;
-};
-ByteAddressBuffer args : register(t0);
-StructuredBuffer<uint> counter : register(t1);
-RWStructuredBuffer<uint> output_args : register(u0);
-
-[numthreads(64, 1, 1)]
-void main(uint id : SV_DispatchThreadID) {
-    uint active = maximum;
-    [branch] if (has_counter != 0) {
-        active = min(active, counter[count_word]);
-    }
-    if (id >= active) {
-        return;
-    }
-    uint at = (first_word + id * stride_words) * 4u;
-    uint3 dispatch = args.Load3(at);
-    uint groups = dispatch.x <= 65535u && dispatch.y != 0 && dispatch.z != 0 ? dispatch.x : 0;
-    uint out_word = id * 4u;
-    output_args[out_word] = groups != 0 ? vertices : 0;
-    output_args[out_word + 1u] = groups;
-    output_args[out_word + 2u] = 0;
-    output_args[out_word + 3u] = 0;
-}
-"#;
+const DIRECT_SOURCE: &str = include_str!("meshemu/convert_direct.hlsl");
 
 fn make_direct() -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
@@ -491,8 +419,8 @@ pub(crate) struct Batch {
     epoch: u64,
     /// The host copies the pass reads, by number (0: none).
     sources: [u64; SOURCES],
-    /// Job order and the first slot for each (source, word, vertices) key.
-    jobs: JobLookup,
+    /// Validated jobs and their output slots; independent of upload memory.
+    jobs: JobQueue,
 }
 
 // SAFETY: the table is the list's own upload memory; D3D12 objects are
@@ -534,15 +462,14 @@ impl Batch {
         }
         // The table header is also a D3D12_DISPATCH_ARGUMENTS record. The
         // command list is submitted only after the CPU has filled the batch;
-        // `publish_count` updates the dispatch dimensions with that final
+        // `publish` updates the dispatch dimensions with that final
         // count before the GPU reads this upload allocation.
         // SAFETY: the list's own upload memory, written before it runs.
         unsafe {
             let header = jobs.cast::<u32>();
-            header.write_volatile(0);
-            header.add(1).write_volatile(1);
-            header.add(2).write_volatile(1);
-            header.add(3).write_volatile(1);
+            for (i, word) in HEADER.into_iter().enumerate() {
+                header.add(i).write_volatile(word);
+            }
         }
         let out = gpu(&scratch)? + base;
         let dispatch = crate::draw::host_signature(2, 12)?;
@@ -563,7 +490,7 @@ impl Batch {
             l.SetComputeRootUnorderedAccessView(5, out);
             // The one indirect dispatch reads its group count from the
             // batch header. Most passes contain far fewer than 256 jobs.
-            l.ExecuteIndirect(&dispatch, 1, &*jobs_buffer, jobs_offset + 4, None, 0);
+            l.ExecuteIndirect(&dispatch, 1, &*jobs_buffer, jobs_offset + DISPATCH_OFFSET, None, 0);
         }
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
         let passes = PASSES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -578,101 +505,46 @@ impl Batch {
         }
         Some(Batch {
             table: jobs as usize, scratch, base, refresh: list.refresh_key(),
-            epoch: list.indirect_epoch(), sources: ids, jobs: JobLookup::new(),
+            epoch: list.indirect_epoch(), sources: ids, jobs: JobQueue::new(),
         })
     }
 
-    /// Where, in [`Batch::scratch`], the draw record of the mesh record at
-    /// `offset` of the host copy `id` is once the pass has run, drawn as
-    /// `vertices` vertices an instance and an instance a group: a job is
-    /// added if there is none. `None` if the pass cannot read that copy or
-    /// has no room left.
-    pub(crate) fn place(&mut self, id: u64, offset: u64, vertices: u32) -> Option<u64> {
-        let source = self.sources.iter().position(|&s| s == id)? as u32;
-        let word = u32::try_from(offset / 4).ok().filter(|_| offset.is_multiple_of(4))?;
-        word.checked_add(3)?;
-        let key = (source, word, vertices);
-        let (i, appended) = self.jobs.reuse_or_append(key)?;
-        if appended {
-            self.write_job(i, key);
-            self.publish_count();
-        }
-        Some(self.base + i as u64 * u64::from(SLOT))
-    }
-
-    /// Appends contiguous draw arguments in the title's order. Validate the
-    /// whole range before changing the batch, since a rejected range may
-    /// be retried in a fresh batch.
+    /// Return the scratch offset of the converted draw range. The CPU
+    /// planner validates the request and preserves title command order.
     pub(crate) fn place_range(&mut self, id: u64, offset: u64, stride: u32, count: u32, vertices: u32) -> Option<u64> {
-        if count == 1 {
-            return self.place(id, offset, vertices);
-        }
-        let i = self.jobs.len();
-        if count == 0 || count as usize > JOBS as usize - i || stride < 12 || !stride.is_multiple_of(4) {
-            return None;
-        }
         let source = self.sources.iter().position(|&s| s == id)? as u32;
-        let first = u32::try_from(offset / 4).ok().filter(|_| offset.is_multiple_of(4))?;
-        let step = stride / 4;
-        first.checked_add((count - 1).checked_mul(step)?)?.checked_add(3)?;
-        for record in 0..count {
-            let key = (source, first + record * step, vertices);
-            let slot = self.jobs.append_ordered(key);
-            self.write_job(slot, key);
+        let table = self.table;
+        let placement = self.jobs.place(
+            Request { source, byte_offset: offset, byte_stride: stride, count, vertices },
+            |slot, words| Self::write_job(table, slot, words),
+        )?;
+        if let Some(header) = placement.header {
+            self.publish(header);
         }
-        self.publish_range_count();
-        Some(self.base + i as u64 * u64::from(SLOT))
+        Some(self.base + placement.first_slot as u64 * u64::from(SLOT))
     }
 
-    fn write_job(&mut self, i: usize, (source, word, vertices): JobKey) {
-        debug_assert!(i < JOBS as usize);
-        let out_word = i as u32 * (SLOT / 4);
-        let table = self.table as *mut u32;
-        // SAFETY: inside the table: fewer than [`JOBS`] jobs before it
-        // ([`Batch::open`]).
+    fn write_job(table: usize, slot: usize, words: [u32; 4]) {
+        debug_assert!(slot < JOBS as usize);
+        // SAFETY: the planner only emits existing slots within the upload
+        // table owned by the command list. Publish the count after the words.
         unsafe {
-            let to = table.add(4 + 4 * i);
-            to.write_volatile(source);
-            to.add(1).write_volatile(word);
-            to.add(2).write_volatile(out_word);
-            to.add(3).write_volatile(vertices);
-        }
-    }
-
-    fn publish_count(&self) {
-        // SAFETY: the upload table belongs to this command list and stays alive until reset.
-        unsafe {
-            let header = self.table as *mut u32;
-            let count = self.jobs.len() as u32;
-            header.write_volatile(count);
-            // A single new job changes the group count at 65, 129, ...;
-            // avoid rewriting the dispatch arguments on every draw.
-            if count > 1 && (count - 1).is_multiple_of(64) {
-                header.add(1).write_volatile(count.div_ceil(64));
+            let job = (table as *mut u32).add(HEADER.len() + words.len() * slot);
+            for (i, word) in words.into_iter().enumerate() {
+                job.add(i).write_volatile(word);
             }
         }
     }
 
-    fn publish_range_count(&self) {
-        // A range can cross several 64-job boundaries in one call.
-        // SAFETY: the upload table belongs to this command list and stays alive until reset.
+    fn publish(&self, HeaderUpdate { count, groups }: HeaderUpdate) {
+        // SAFETY: this command list owns the upload table until reset; the
+        // list is only submitted after recording has filled it.
         unsafe {
             let header = self.table as *mut u32;
-            let count = self.jobs.len() as u32;
             header.write_volatile(count);
-            header.add(1).write_volatile(count.div_ceil(64).max(1));
+            if let Some(groups) = groups {
+                header.add(1).write_volatile(groups);
+            }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{JOBS, SLOT, TABLE};
-
-    #[test]
-    fn a_pass_covers_its_table() {
-        assert_eq!(JOBS % 64, 0);
-        assert_eq!(TABLE, 16 + 16 * u64::from(JOBS));
-        assert_eq!(SLOT, 16);
     }
 }

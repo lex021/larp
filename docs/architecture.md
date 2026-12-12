@@ -47,6 +47,17 @@ The root [Cargo.toml](../Cargo.toml) defines a Rust workspace containing `apps/*
 - For offline `larp translate`, `LARP_HOST_MAX_WAVE=32` selects the 32-lane host path and `LARP_HOST_NVIDIA=1` enables NVIDIA-specific shader emission. These are translation overrides; they do not replace runtime GPU detection in `larp-gpu` ([`translate.rs`](../apps/larp/src/offline/translate.rs)).
 - Title-specific behavior belongs in `larp-game` where appropriate. Profiling instrumentation is exposed through `larp-tracy` and the corresponding build feature.
 
+## Pascal Corner conversion
+
+The [D3D12 adapter](../crates/larp-gpu/src/meshemu.rs) owns resource
+lifetimes, mapped upload writes and dispatch recording. The [CPU job planner](../crates/larp-gpu/src/meshemu/jobs.rs)
+validates complete ranges before emitting any record and defines the upload
+table layout. The [lookup](../crates/larp-gpu/src/meshemu/lookup.rs) only
+maps job keys to their first output slot; multi-record draws still need
+contiguous slots. Changes to range validation and reuse can be tested without
+D3D12. The conversion shaders live next to the planner as [batched](../crates/larp-gpu/src/meshemu/convert_batch.hlsl)
+and [direct](../crates/larp-gpu/src/meshemu/convert_direct.hlsl) HLSL sources.
+
 ## Choosing a first change
 
 1. Locate the report in the grouped issue backlog and look for overlapping pull requests using the catalogs linked in [AGENTS.md](../AGENTS.md).
