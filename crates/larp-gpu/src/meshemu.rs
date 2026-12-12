@@ -11,6 +11,10 @@ use windows::core::{Interface, s};
 
 use crate::host::{HostList, host};
 
+mod lookup;
+
+use lookup::{JobKey, JobLookup};
+
 /// The patch's module: the `d3d12.dll` beside the exe, by its full path
 /// (the patch loads Windows' own `d3d12.dll` too, under the same name).
 /// Asked once the device is made, long after the patch is loaded.
@@ -157,9 +161,6 @@ const TABLE: u64 = 16 + 16 * JOBS as u64;
 pub(crate) const SLOT: u32 = 16;
 /// The host copies one pass can read.
 const SOURCES: usize = 4;
-/// A batch can hold at most [`JOBS`] keys, so a fixed 2x open-addressed
-/// table stays at or below 50% load and avoids a linear scan for each draw.
-const LOOKUP_SLOTS: usize = JOBS as usize * 2;
 
 /// The conversion pass. Per job: the source (0-3), the record's word in
 /// it, the word of its place in the pass's output, the vertices a group.
@@ -490,10 +491,8 @@ pub(crate) struct Batch {
     epoch: u64,
     /// The host copies the pass reads, by number (0: none).
     sources: [u64; SOURCES],
-    /// The jobs so far: (source, word, vertices).
-    known: Vec<(u32, u32, u32)>,
-    /// Index + 1 for keys in `known`; zero marks an empty bucket.
-    lookup: [u16; LOOKUP_SLOTS],
+    /// Job order and the first slot for each (source, word, vertices) key.
+    jobs: JobLookup,
 }
 
 // SAFETY: the table is the list's own upload memory; D3D12 objects are
@@ -579,8 +578,7 @@ impl Batch {
         }
         Some(Batch {
             table: jobs as usize, scratch, base, refresh: list.refresh_key(),
-            epoch: list.indirect_epoch(), sources: ids, known: Vec::with_capacity(64),
-            lookup: [0; LOOKUP_SLOTS],
+            epoch: list.indirect_epoch(), sources: ids, jobs: JobLookup::new(),
         })
     }
 
@@ -594,18 +592,12 @@ impl Batch {
         let word = u32::try_from(offset / 4).ok().filter(|_| offset.is_multiple_of(4))?;
         word.checked_add(3)?;
         let key = (source, word, vertices);
-        let base = self.base;
-        let place = |i: usize| base + i as u64 * u64::from(SLOT);
-        if let Some(i) = self.find(key) {
-            return Some(place(i));
+        let (i, appended) = self.jobs.reuse_or_append(key)?;
+        if appended {
+            self.write_job(i, key);
+            self.publish_count();
         }
-        let i = self.known.len();
-        if i == JOBS as usize {
-            return None;
-        }
-        self.push_job(key);
-        self.publish_count();
-        Some(place(i))
+        Some(self.base + i as u64 * u64::from(SLOT))
     }
 
     /// Appends contiguous draw arguments in the title's order. Validate the
@@ -615,7 +607,7 @@ impl Batch {
         if count == 1 {
             return self.place(id, offset, vertices);
         }
-        let i = self.known.len();
+        let i = self.jobs.len();
         if count == 0 || count as usize > JOBS as usize - i || stride < 12 || !stride.is_multiple_of(4) {
             return None;
         }
@@ -624,19 +616,17 @@ impl Batch {
         let step = stride / 4;
         first.checked_add((count - 1).checked_mul(step)?)?.checked_add(3)?;
         for record in 0..count {
-            self.push_job((source, first + record * step, vertices));
+            let key = (source, first + record * step, vertices);
+            let slot = self.jobs.append_ordered(key);
+            self.write_job(slot, key);
         }
         self.publish_range_count();
         Some(self.base + i as u64 * u64::from(SLOT))
     }
 
-    fn push_job(&mut self, key: (u32, u32, u32)) {
-        let (source, word, vertices) = key;
-        let i = self.known.len();
+    fn write_job(&mut self, i: usize, (source, word, vertices): JobKey) {
         debug_assert!(i < JOBS as usize);
         let out_word = i as u32 * (SLOT / 4);
-        self.known.push(key);
-        self.remember(key, i);
         let table = self.table as *mut u32;
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it
         // ([`Batch::open`]).
@@ -653,7 +643,7 @@ impl Batch {
         // SAFETY: the upload table belongs to this command list and stays alive until reset.
         unsafe {
             let header = self.table as *mut u32;
-            let count = self.known.len() as u32;
+            let count = self.jobs.len() as u32;
             header.write_volatile(count);
             // A single new job changes the group count at 65, 129, ...;
             // avoid rewriting the dispatch arguments on every draw.
@@ -668,54 +658,10 @@ impl Batch {
         // SAFETY: the upload table belongs to this command list and stays alive until reset.
         unsafe {
             let header = self.table as *mut u32;
-            let count = self.known.len() as u32;
+            let count = self.jobs.len() as u32;
             header.write_volatile(count);
             header.add(1).write_volatile(count.div_ceil(64).max(1));
         }
-    }
-
-    fn hash(key: (u32, u32, u32)) -> usize {
-        let (source, word, vertices) = key;
-        let mut h = u64::from(source).wrapping_mul(0x9e37_79b1_85eb_ca87)
-            ^ u64::from(word).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
-            ^ u64::from(vertices).wrapping_mul(0x1656_67b1_9e37_79f9);
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        h ^= h >> 33;
-        (h as usize) & (LOOKUP_SLOTS - 1)
-    }
-
-    fn find(&self, key: (u32, u32, u32)) -> Option<usize> {
-        let mut bucket = Self::hash(key);
-        for _ in 0..LOOKUP_SLOTS {
-            let entry = self.lookup[bucket];
-            if entry == 0 {
-                return None;
-            }
-            let index = usize::from(entry - 1);
-            if self.known[index] == key {
-                return Some(index);
-            }
-            bucket = (bucket + 1) & (LOOKUP_SLOTS - 1);
-        }
-        None
-    }
-
-    fn remember(&mut self, key: (u32, u32, u32), index: usize) {
-        let mut bucket = Self::hash(key);
-        for _ in 0..LOOKUP_SLOTS {
-            let entry = self.lookup[bucket];
-            if entry == 0 {
-                self.lookup[bucket] = (index + 1) as u16;
-                return;
-            }
-            let existing = usize::from(entry - 1);
-            if self.known[existing] == key {
-                return;
-            }
-            bucket = (bucket + 1) & (LOOKUP_SLOTS - 1);
-        }
-        unreachable!("Corner lookup table is sized at twice the job capacity");
     }
 }
 
