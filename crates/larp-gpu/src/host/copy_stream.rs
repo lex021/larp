@@ -25,16 +25,8 @@ fn linear(n: usize, info: &impl Fn(usize) -> Info) -> bool {
     n != 0
 }
 
-pub(super) fn prepare(
-    n: usize,
-    info: impl Fn(usize) -> Info,
-    fallback: impl FnOnce() -> Vec<Vec<usize>>,
-) -> Runs {
-    if linear(n, &info) {
-        Runs::Direct(n)
-    } else {
-        Runs::Indexed(fallback())
-    }
+pub(super) fn prepare(n: usize, info: impl Fn(usize) -> Info, fallback: impl FnOnce() -> Vec<Vec<usize>>) -> Runs {
+    if linear(n, &info) { Runs::Direct(n) } else { Runs::Indexed(fallback()) }
 }
 
 impl Runs {
@@ -44,13 +36,7 @@ impl Runs {
             Self::Indexed(r) => r.len(),
         }
     }
-    pub(super) fn emit(
-        &mut self,
-        k: usize,
-        info: impl Fn(usize) -> Info,
-        batch: bool,
-        copy: impl FnMut(usize, u64),
-    ) {
+    pub(super) fn emit(&mut self, k: usize, info: impl Fn(usize) -> Info, batch: bool, copy: impl FnMut(usize, u64)) {
         match self {
             Self::Direct(n) => send(0..*n, info, batch, copy),
             Self::Indexed(r) => emit(&mut r[k], info, batch, copy),
@@ -58,12 +44,7 @@ impl Runs {
     }
 }
 
-fn emit(
-    run: &mut [usize],
-    info: impl Fn(usize) -> Info,
-    batch: bool,
-    copy: impl FnMut(usize, u64),
-) {
+fn emit(run: &mut [usize], info: impl Fn(usize) -> Info, batch: bool, copy: impl FnMut(usize, u64)) {
     if batch && run.len() > 2 {
         run.sort_unstable_by_key(|&i| {
             let c = info(i);
@@ -75,12 +56,7 @@ fn emit(
 
 // Fold adjacent source and destination spans only within the same barrier
 // interval and accounting class. Never read the next descriptor twice.
-fn send(
-    indices: impl Iterator<Item = usize>,
-    info: impl Fn(usize) -> Info,
-    batch: bool,
-    mut copy: impl FnMut(usize, u64),
-) {
+fn send(indices: impl Iterator<Item = usize>, info: impl Fn(usize) -> Info, batch: bool, mut copy: impl FnMut(usize, u64)) {
     if !batch {
         for i in indices {
             copy(i, info(i).4)
@@ -113,11 +89,7 @@ mod tests {
     use super::*;
     fn sequence(v: &[Info], fast: bool, batch: bool) -> Vec<Vec<(usize, u64)>> {
         let fallback = || super::super::copy_runs_core(v.len(), |i| (v[i].0, v[i].2, v[i].4));
-        let mut p = if fast {
-            prepare(v.len(), |i| v[i], fallback)
-        } else {
-            Runs::Indexed(fallback())
-        };
+        let mut p = if fast { prepare(v.len(), |i| v[i], fallback) } else { Runs::Indexed(fallback()) };
         (0..p.len())
             .map(|k| {
                 let mut ops = vec![];
@@ -129,22 +101,11 @@ mod tests {
 
     #[test]
     fn direct_only_for_disjoint_writes_in_emission_order() {
-        let mut v = vec![
-            (1, 1, 0, 0, 4, 0),
-            (1, 1, 4, 4, 4, 0),
-            (1, 1, 8, 8, 4, 1),
-            (2, 1, 0, 0, 4, 0),
-        ];
+        let mut v = vec![(1, 1, 0, 0, 4, 0), (1, 1, 4, 4, 4, 0), (1, 1, 8, 8, 4, 1), (2, 1, 0, 0, 4, 0)];
         assert!(linear(v.len(), &|i| v[i]));
         assert_eq!(sequence(&v, true, true), [vec![(0, 8), (2, 4), (3, 4)]]);
         assert_eq!(sequence(&v, true, false), sequence(&v, false, false));
-        for bad in [
-            (1, 1, 3, 4, 4, 0),
-            (1, 0, 4, 4, 4, 0),
-            (0, 1, 4, 4, 4, 0),
-            (1, 1, 4, 4, 0, 0),
-            (1, 1, u64::MAX, 4, 4, 0),
-        ] {
+        for bad in [(1, 1, 3, 4, 4, 0), (1, 0, 4, 4, 4, 0), (0, 1, 4, 4, 4, 0), (1, 1, 4, 4, 0, 0), (1, 1, u64::MAX, 4, 4, 0)] {
             v[1] = bad;
             assert!(!linear(v.len(), &|i| v[i]));
         }
@@ -178,14 +139,7 @@ mod tests {
     fn direct_emission_preserves_order_and_source_gaps() {
         let mut v = Vec::new();
         for i in 0..512u64 {
-            v.push((
-                (i / 128) as usize,
-                (i / 32) as usize,
-                i * 4,
-                i * 4 + i / 7,
-                4,
-                (i / 9) as usize % 2,
-            ));
+            v.push(((i / 128) as usize, (i / 32) as usize, i * 4, i * 4 + i / 7, 4, (i / 9) as usize % 2));
         }
         assert!(linear(v.len(), &|i| v[i]));
         for batch in [false, true] {

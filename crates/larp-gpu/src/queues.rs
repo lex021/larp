@@ -72,14 +72,25 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// Experimental D3D12 compute engine, sharing the existing cross-queue fences.
+pub(crate) fn async_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !one() && std::env::var_os("LARP_ASYNC_COMPUTE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("host queues: dedicated D3D12 compute enabled");
+        }
+        on
+    })
+}
+
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() { windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+pub(crate) fn allocator_kind(compute: bool) -> usize {
+    if compute && async_compute() { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.

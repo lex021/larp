@@ -1,6 +1,9 @@
 //! The title's depth of field, as its programs name it ([`PROGRAMS`]).
-//! Nothing here changes what is drawn: the list is what a switch for the
-//! effect (issue #446, `LARP_DOF`) would act on, and there is none yet.
+//! On the verified 1.0.2.1 Series X path, its only active composite is the
+//! indirect pixel blend [`COMPOSITE_INDIRECT_BLEND_HASH`]. `LARP_DOF=0`
+//! skips that draw before its argument buffer is inspected; other composite
+//! forms remain untouched because their safe replacement has not been
+//! established on every console profile.
 //!
 //! What the containers the title creates its pipelines with say
 //! (`pipeline::created`: the `PS_<name>_<hash>_Wrapped` each holds, and its
@@ -21,13 +24,12 @@
 //! ([`Role::AwareResolve`]): they are not passes of it and are never to be
 //! dropped.
 //!
-//! What is not known, and why there is no switch:
-//! - which form a frame runs (the title creates every permutation and binds
-//!   what it needs), and which of the passes a frame without blur runs;
-//! - what the composite's target holds when its dispatch is dropped. It is
-//!   an output the next pass reads: without the composite it keeps an
-//!   earlier frame's content or none. `LARP_SKIP_PIPELINES` drops exactly
-//!   so, which makes it the check and not the switch;
+//! What remains unknown:
+//! - whether other console profiles use this indirect composite or one of
+//!   the direct/compute forms, which this switch deliberately leaves alone;
+//! - what the compute composite's target holds when its dispatch is dropped.
+//!   `LARP_SKIP_PIPELINES` can inspect that separate path, but it is not
+//!   disabled by `LARP_DOF`;
 //! - whether `CS_SkipComposite` run in `CS_Composite`'s place (its bindings
 //!   fit) gives the unblurred picture: `t80` is read by both and its
 //!   content at the composite is not established.
@@ -37,6 +39,65 @@
 //! composites run and keeps what each reads and writes (`t80` among it);
 //! `LARP_SKIP_PIPELINES=8bdf68156179f2a0` (or the pixel composites) then
 //! shows what the dropped pass leaves behind.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Once, OnceLock};
+
+/// `PS_CompositeIndirectDrawBlend_b2bfd10d`: the in-place indirect alpha
+/// blend that applies depth of field over the sharp scene colour target.
+pub const COMPOSITE_INDIRECT_BLEND_HASH: &str = "456f02b52910aabc";
+
+static OFF: AtomicBool = AtomicBool::new(false);
+static SKIP_REPORTED: Once = Once::new();
+
+/// Read the optional process-level switch once before the title starts.
+/// Depth of field stays on by default; `LARP_DOF=0` opts out.
+pub fn open() {
+    static OPENED: OnceLock<()> = OnceLock::new();
+    OPENED.get_or_init(|| {
+        let value = std::env::var("LARP_DOF").ok();
+        let off = match value
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("0" | "off" | "false" | "no") => true,
+            Some("1" | "on" | "true" | "yes") | None => false,
+            Some(value) => {
+                tracing::warn!(
+                    value,
+                    "LARP_DOF: expected 0/off or 1/on; keeping depth of field enabled"
+                );
+                false
+            }
+        };
+        OFF.store(off, Relaxed);
+        tracing::info!(enabled = !off, "depth of field");
+    });
+}
+
+/// Whether the title's depth-of-field composite is disabled this run.
+#[inline]
+pub fn is_off() -> bool {
+    OFF.load(Relaxed)
+}
+
+/// Say once that the build reached the composite hash this switch gates.
+pub(crate) fn note_skipped() {
+    SKIP_REPORTED.call_once(|| {
+        tracing::info!(
+            hash = COMPOSITE_INDIRECT_BLEND_HASH,
+            "depth of field: indirect composite skipped"
+        );
+    });
+}
+
+/// Whether `hash` names the indirect in-place depth-of-field composite.
+#[inline]
+pub fn is_composite_indirect_blend(hash: &str) -> bool {
+    hash == COMPOSITE_INDIRECT_BLEND_HASH
+}
 
 /// What a program of the effect does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,40 +140,109 @@ const fn p(hash: &'static str, name: &'static str, role: Role) -> Program {
         b'C' => "compute",
         _ => "pixel",
     };
-    Program { hash, stage, name, role }
+    Program {
+        hash,
+        stage,
+        name,
+        role,
+    }
 }
 
 /// The programs of build 1.0.2.1, in the order the title creates them.
 pub const PROGRAMS: &[Program] = &[
-    p("4996d173208d83eb", "CS_AutofocusSceneDepthScanInitialReduction_cac01a67", Role::Focus),
-    p("c3ed1564a33b2649", "CS_AutofocusSceneDepthScanFinalReduction_a00a21f4", Role::Focus),
-    p("2bfdc19dc1f25b3a", "CS_ComputeLensParameters_42442947", Role::Lens),
-    p("317f9d22d946ff2e", "CS_TileClassificationDownsample8x8_3a39267b", Role::Classify),
-    p("291822a279c07067", "CS_DOF2TileClassificationDownsample8x8_3a39267b", Role::Classify),
-    p("6aa0d2e1c65940f3", "CS_TileClassificationDownsample3x3_202d41a7", Role::Classify),
-    p("2b17036bf3a1d615", "CS_TileClassificationNeighborhood3x3_f310e022", Role::Classify),
+    p(
+        "4996d173208d83eb",
+        "CS_AutofocusSceneDepthScanInitialReduction_cac01a67",
+        Role::Focus,
+    ),
+    p(
+        "c3ed1564a33b2649",
+        "CS_AutofocusSceneDepthScanFinalReduction_a00a21f4",
+        Role::Focus,
+    ),
+    p(
+        "2bfdc19dc1f25b3a",
+        "CS_ComputeLensParameters_42442947",
+        Role::Lens,
+    ),
+    p(
+        "317f9d22d946ff2e",
+        "CS_TileClassificationDownsample8x8_3a39267b",
+        Role::Classify,
+    ),
+    p(
+        "291822a279c07067",
+        "CS_DOF2TileClassificationDownsample8x8_3a39267b",
+        Role::Classify,
+    ),
+    p(
+        "6aa0d2e1c65940f3",
+        "CS_TileClassificationDownsample3x3_202d41a7",
+        Role::Classify,
+    ),
+    p(
+        "2b17036bf3a1d615",
+        "CS_TileClassificationNeighborhood3x3_f310e022",
+        Role::Classify,
+    ),
     p(
         "f83f0ca30c60c3ac",
         "CS_TileClassificationNeighborhood3x3WithLookingGlassMask_f310e022",
         Role::Classify,
     ),
-    p("f8a6133bfedc5759", "CS_TileClassificationNeighborhoodBoundary_38d976c4", Role::Classify),
-    p("625d0224090f4914", "CS_PrefilterColor_ff3b9f16", Role::Prefilter),
+    p(
+        "f8a6133bfedc5759",
+        "CS_TileClassificationNeighborhoodBoundary_38d976c4",
+        Role::Classify,
+    ),
+    p(
+        "625d0224090f4914",
+        "CS_PrefilterColor_ff3b9f16",
+        Role::Prefilter,
+    ),
     p(
         "445c61b3089eb8f0",
         "CS_TileClassificationNeighborhoodBoundaryWithLookingGlassMask_38d976c4",
         Role::Classify,
     ),
-    p("44fdeb707f882b7d", "CS_PrefilterBoundaryColor_2f0c1193", Role::Prefilter),
-    p("eeed5064d5ad1c77", "CS_PrefilterColorFullRes_ff3b9f16", Role::Prefilter),
-    p("2d6aa72e59ad512f", "CS_PrefilterBoundaryColorFullRes_2f0c1193", Role::Prefilter),
-    p("3e899614f7e93280", "CS_SkipPrefilterColor_396b0e7d", Role::SkipPrefilter),
+    p(
+        "44fdeb707f882b7d",
+        "CS_PrefilterBoundaryColor_2f0c1193",
+        Role::Prefilter,
+    ),
+    p(
+        "eeed5064d5ad1c77",
+        "CS_PrefilterColorFullRes_ff3b9f16",
+        Role::Prefilter,
+    ),
+    p(
+        "2d6aa72e59ad512f",
+        "CS_PrefilterBoundaryColorFullRes_2f0c1193",
+        Role::Prefilter,
+    ),
+    p(
+        "3e899614f7e93280",
+        "CS_SkipPrefilterColor_396b0e7d",
+        Role::SkipPrefilter,
+    ),
     p("71a05a51672e23a0", "CS_SimpleMainBlur_84889d4c", Role::Blur),
     p("03c01507703d7449", "CS_MainBlur_446b3af2", Role::Blur),
-    p("0e0a8a266fe79a4a", "CS_SkipComposite_a818a0ae", Role::SkipComposite),
-    p("e080e6a7cfb63a5b", "CS_ResetIndirectArgsBuffer_6615455a", Role::Args),
+    p(
+        "0e0a8a266fe79a4a",
+        "CS_SkipComposite_a818a0ae",
+        Role::SkipComposite,
+    ),
+    p(
+        "e080e6a7cfb63a5b",
+        "CS_ResetIndirectArgsBuffer_6615455a",
+        Role::Args,
+    ),
     p("8bdf68156179f2a0", "CS_Composite_19260497", Role::Composite),
-    p("83d6b67393c1aa6d", "CS_SceneColorTemporalResolveDOFAware_ecd3fb1f", Role::AwareResolve),
+    p(
+        "83d6b67393c1aa6d",
+        "CS_SceneColorTemporalResolveDOFAware_ecd3fb1f",
+        Role::AwareResolve,
+    ),
     p(
         "857144d087e8dbcb",
         "CS_SceneColorTemporalResolveWithLumaDOFAware_ecd3fb1f",
@@ -128,18 +258,58 @@ pub const PROGRAMS: &[Program] = &[
         "CS_SceneColorTemporalResolveDualOutputWithLumaDOFAware_ecd3fb1f",
         Role::AwareResolve,
     ),
-    p("2d4c9dc7640457e3", "PS_DownsampleDepth_03f5dec9", Role::Downsample),
-    p("121bc9395ebef4c4", "PS_CopyDepth_03f5dec9", Role::Downsample),
-    p("f987c56098b9faff", "PS_DownsampleColorAndCoC_2b2010b8", Role::Downsample),
-    p("4786c6423491f17d", "PS_CopyColorAndCoC_c03c8b08", Role::Downsample),
-    p("1dca253e4b0cc674", "PS_ClassificationTileDownsampleHorizontal_1ee0b30c", Role::Classify),
-    p("6fb761d66618176d", "PS_ClassificationTileDownsampleVertical_48d51892", Role::Classify),
-    p("d3a69677311a5eae", "PS_ClassificationTileNeighborhood_48d51892", Role::Classify),
-    p("517d613c209f134e", "PS_PrefilterColor_dc42531a", Role::Prefilter),
-    p("fa656998b7943391", "PS_PrefilterColorFullRes_dc42531a", Role::Prefilter),
+    p(
+        "2d4c9dc7640457e3",
+        "PS_DownsampleDepth_03f5dec9",
+        Role::Downsample,
+    ),
+    p(
+        "121bc9395ebef4c4",
+        "PS_CopyDepth_03f5dec9",
+        Role::Downsample,
+    ),
+    p(
+        "f987c56098b9faff",
+        "PS_DownsampleColorAndCoC_2b2010b8",
+        Role::Downsample,
+    ),
+    p(
+        "4786c6423491f17d",
+        "PS_CopyColorAndCoC_c03c8b08",
+        Role::Downsample,
+    ),
+    p(
+        "1dca253e4b0cc674",
+        "PS_ClassificationTileDownsampleHorizontal_1ee0b30c",
+        Role::Classify,
+    ),
+    p(
+        "6fb761d66618176d",
+        "PS_ClassificationTileDownsampleVertical_48d51892",
+        Role::Classify,
+    ),
+    p(
+        "d3a69677311a5eae",
+        "PS_ClassificationTileNeighborhood_48d51892",
+        Role::Classify,
+    ),
+    p(
+        "517d613c209f134e",
+        "PS_PrefilterColor_dc42531a",
+        Role::Prefilter,
+    ),
+    p(
+        "fa656998b7943391",
+        "PS_PrefilterColorFullRes_dc42531a",
+        Role::Prefilter,
+    ),
     p("b8f550455b003db7", "PS_MainBlur_63780026", Role::Blur),
     p("fc1d3a0b71275bae", "PS_Composite_1c84c9be", Role::Composite),
-    p("456f02b52910aabc", "PS_CompositeIndirectDrawBlend_b2bfd10d", Role::Composite),
+    p(
+        "456f02b52910aabc",
+        "PS_CompositeIndirectDrawBlend_b2bfd10d",
+        Role::Composite,
+    ),
 ];
 
 /// The effect's program with this hash (16 lower-case hex digits), if it
@@ -155,9 +325,14 @@ mod tests {
     #[test]
     fn every_program_is_listed_once_by_a_hash_the_layer_prints() {
         for (i, p) in PROGRAMS.iter().enumerate() {
-            let hex = p.hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            let hex = p
+                .hash
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
             assert!(p.hash.len() == 16 && hex, "{}", p.name);
-            let twice = PROGRAMS[..i].iter().any(|q| q.hash == p.hash || q.name == p.name);
+            let twice = PROGRAMS[..i]
+                .iter()
+                .any(|q| q.hash == p.hash || q.name == p.name);
             assert!(!twice, "{}", p.name);
             assert_eq!(program(p.hash), Some(p));
         }
@@ -182,7 +357,9 @@ mod tests {
     #[test]
     fn the_compute_form_has_one_composite_and_the_titles_two_stand_ins() {
         let of = |role: Role| -> Vec<&'static str> {
-            let compute = PROGRAMS.iter().filter(|p| p.role == role && p.stage == "compute");
+            let compute = PROGRAMS
+                .iter()
+                .filter(|p| p.role == role && p.stage == "compute");
             compute.map(|p| p.hash).collect()
         };
         assert_eq!(of(Role::Composite), ["8bdf68156179f2a0"]);

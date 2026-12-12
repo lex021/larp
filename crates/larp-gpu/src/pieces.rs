@@ -134,6 +134,19 @@ const OWN: u64 = LARGE / 2;
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
+
+/// Mapping granularity for the streamed geometry pool. One MiB limits unused
+/// resident card memory; larger chunks can reduce mapping work if memory is
+/// plentiful. The choice is fixed for the process.
+fn chunk() -> u64 {
+    static CHOSEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CHOSEN.get_or_init(|| {
+        match std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(mb @ (1 | 2 | 4)) => (mb << 20).min(CHUNK),
+            _ => 1 << 20,
+        }
+    })
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -417,7 +430,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );

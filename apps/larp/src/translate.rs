@@ -509,7 +509,10 @@ fn translate_program(
                         // As the layer does, our own code in place of
                         // the translation's; the checks below are then of it.
                         let replaced = shader_replace::stage_name(shader.stage)
-                            .and_then(|stage| shader_replace::apply(hash, stage, &mut shader));
+                            .and_then(|stage| {
+                                shader_replace::apply(hash, stage, &mut shader).map(std::path::Path::to_path_buf)
+                                    .or_else(|| shader_replace::apply_optimized(hash, stage, &mut shader))
+                            });
                         if let Some(file) = replaced {
                             t.replaced += 1;
                             if t.list {

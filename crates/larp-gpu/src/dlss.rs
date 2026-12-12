@@ -92,6 +92,8 @@ pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const DITTO: u32 = 3;
+pub const HELIX_DLSS: u32 = 4;
+pub const HELIX_FSR4: u32 = 5;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -107,7 +109,7 @@ const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 
 /// Why DLSS and FSR, by their number less one, cannot answer in this run.
-static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
+static MISSING: [OnceLock<String>; HELIX_FSR4 as usize] = [const { OnceLock::new() }; HELIX_FSR4 as usize];
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
@@ -132,6 +134,8 @@ fn ready(upscaler: u32) -> bool {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
+        HELIX_DLSS => HELIX_SR.get().is_some(),
+        HELIX_FSR4 => crate::fsr::ready(crate::ffx::Library::HelixFsr4),
         _ => true,
     }
 }
@@ -141,6 +145,8 @@ fn name(upscaler: u32) -> &'static str {
         DLSS => "DLSS",
         FSR => "FSR",
         DITTO => "DittoSR",
+        HELIX_DLSS => "HLX DLSS",
+        HELIX_FSR4 => "HLX FSR 4",
         _ => "the title's own",
     }
 }
@@ -165,11 +171,13 @@ fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
-/// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
-/// number) for the default. From any thread, taken at the title's frame
-/// reset (module comment).
+/// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`], [`DITTO`],
+/// [`HELIX_DLSS`] or [`HELIX_FSR4`]; `None` (or any other number) for the
+/// default. From any thread, taken at the title's frame reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
+    let which = which
+        .filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | HELIX_DLSS | HELIX_FSR4))
+        .unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
@@ -224,7 +232,7 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
+    if matches!(asked, DLSS | FSR | DITTO | HELIX_DLSS | HELIX_FSR4) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
             .map(String::as_str)
@@ -245,6 +253,14 @@ pub fn status() -> String {
             FSR => said.push(match crate::fsr::version(crate::ffx::Library::Amd) {
                 Some(v) => larp_core::i18n::format("status.fsr_version_answers", &[&v]),
                 None => larp_core::i18n::text("status.fsr_answers").to_owned(),
+            }),
+            HELIX_DLSS => said.push(match crate::fsr::version(crate::ffx::Library::HelixDlss) {
+                Some(v) => format!("HLX DLSS ({v})"),
+                None => "HLX DLSS".to_owned(),
+            }),
+            HELIX_FSR4 => said.push(match crate::fsr::version(crate::ffx::Library::HelixFsr4) {
+                Some(v) => format!("HLX FSR 4 ({v})"),
+                None => "HLX FSR 4".to_owned(),
             }),
             _ => {}
         },
@@ -268,6 +284,7 @@ fn taken() -> u64 {
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
 pub fn render_frame_begins() {
+    crate::meshemu::report_scale_sample();
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
@@ -301,6 +318,9 @@ pub fn resetting() {
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
+        if was != NOT_TAKEN {
+            crate::meshemu::scale_changed(name(upscaler_of(asked)), f32::from_bits(asked as u32));
+        }
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),
@@ -742,6 +762,20 @@ unsafe impl Send for Ngx {}
 unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
+static HELIX_SR: OnceLock<Ngx> = OnceLock::new();
+
+pub fn prepare_helix_sr() -> Result<String, String> {
+    let path = std::env::var_os("LARP_HELIXSR_DLSS_PATH")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_exe().ok().map(|p| p.with_file_name("HelixSR")))
+        .ok_or("no HelixSR folder")?
+        .join("helixsr.dll");
+    let ngx = load_local_ngx(&path)?;
+    check_super_sampling(&ngx, Some(&path.display().to_string()))?;
+    let _ = HELIX_SR.set(ngx);
+    Ok(format!("HelixSR provider {}", path.display()))
+}
+
 
 /// NGX, once [`prepare`] made it ready.
 pub(crate) fn ngx() -> Option<&'static Ngx> {
@@ -840,10 +874,13 @@ pub(crate) fn model_folder() -> Option<String> {
     })
 }
 
-/// The folder a variable of the value `value` names: none where it is not
-/// set, empty or blank.
+/// The folder a variable of the value `value` names, without the spaces
+/// and quotes cmd keeps (`set LARP_DLSS_PATH="D:\My Games\dlss"`): none where
+/// it is not set or nothing is left.
 fn folder_of(value: Option<String>) -> Option<String> {
-    value.filter(|folder| !folder.trim().is_empty())
+    value
+        .and_then(|v| larp_core::config::env_path_value(std::ffi::OsStr::new(&v)))
+        .map(|p| p.display().to_string())
 }
 
 #[cfg(test)]
@@ -854,6 +891,10 @@ fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
     }
     let named = Some(r"C:\Larp\bin\dlss".to_owned());
     assert_eq!(folder_of(named.clone()), named);
+    for value in [r#""C:\Larp\bin\dlss""#, r"C:\Larp\bin\dlss ", r#" "C:\Larp\bin\dlss" "#] {
+        assert_eq!(folder_of(Some(value.to_owned())), named, "{value:?}");
+    }
+    assert_eq!(folder_of(Some(r#""""#.to_owned())), None);
 }
 
 /// NGX's own log lines (`LARP_DLSS_LOG=1`).
@@ -938,8 +979,71 @@ fn preset_name(preset: u32) -> String {
 /// Err: why DLSS is not used.
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
-    let host = crate::host::host().ok_or("no host D3D12 device")?;
     let (module, core) = load_core()?;
+    let model = model_folder();
+    let ngx = init_ngx(module, &core, model.as_deref())?;
+    check_super_sampling(&ngx, model.as_deref())?;
+    let Ngx { preset, negate_jitter, layout, .. } = ngx;
+    let _ = NGX.set(ngx);
+    Ok(format!(
+        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        model.as_deref().unwrap_or("none (the program's own)"),
+        preset_name(preset),
+        layout.name,
+        if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
+    ))
+}
+
+fn check_super_sampling(ngx: &Ngx, model: Option<&str>) -> Result<(), String> {
+    let mut caps = std::ptr::null_mut();
+    // SAFETY: the export; it writes the map's pointer.
+    let result = unsafe { (ngx.capability)(&mut caps) };
+    if !succeeded(result) || caps.is_null() {
+        return Err(format!(
+            "NGX gave no capability parameters ({})",
+            result_text(result)
+        ));
+    }
+    let map = Map { params: caps, layout: ngx.layout };
+    let available = map.get_i32(c"SuperSampling.Available");
+    let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
+    let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
+    // SAFETY: a map from `get_capability`, which the caller destroys.
+    unsafe { (ngx.destroy)(caps) };
+    if old_driver.is_some_and(|v| v != 0) {
+        return Err("DLSS needs a newer driver".to_owned());
+    }
+    if available != Some(1) {
+        return Err(format!(
+            "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {}; \
+             model folder {})",
+            init_result_text(init_result),
+            model.unwrap_or("none: LARP_DLSS_PATH unset")
+        ));
+    }
+    Ok(())
+}
+
+/// Initializes a standalone local provider through the same NGX ABI as the driver.
+pub(crate) fn load_local_ngx(path: &std::path::Path) -> Result<Ngx, String> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    let path = std::fs::canonicalize(path).map_err(|why| format!("{}: {why}", path.display()))?;
+    let encoded = wide(&path.to_string_lossy());
+    // SAFETY: a terminated absolute path. Keep the module loaded for the run.
+    let module = unsafe {
+        LoadLibraryExW(encoded.as_ptr(), std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
+    };
+    if module.is_null() {
+        return Err(format!("{}: {}", path.display(), std::io::Error::last_os_error()));
+    }
+    init_ngx(module as usize, &path.display().to_string(), None)
+}
+
+fn init_ngx(module: usize, core: &str, model: Option<&str>) -> Result<Ngx, String> {
+    let host = crate::host::host().ok_or("no host D3D12 device")?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
     let allocate = export(module, c"NVSDK_NGX_D3D12_AllocateParameters")?;
@@ -968,10 +1072,9 @@ pub fn prepare() -> Result<String, String> {
         )
     };
     // The model's folder, searched after the program's own (or `dlss\` beside `larp.exe`).
-    let model = model_folder();
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        model.map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
     );
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
@@ -1006,35 +1109,7 @@ pub fn prepare() -> Result<String, String> {
         ));
     }
     let layout = probe(allocate, destroy).ok_or("NGX's parameter maps have neither known layout")?;
-    let mut caps = std::ptr::null_mut();
-    // SAFETY: the export; it writes the map's pointer.
-    let result = unsafe { get_capability(&mut caps) };
-    if !succeeded(result) || caps.is_null() {
-        return Err(format!(
-            "NGX gave no capability parameters ({})",
-            result_text(result)
-        ));
-    }
-    let map = Map { params: caps, layout };
-    let available = map.get_i32(c"SuperSampling.Available");
-    let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
-    let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
-    // SAFETY: a map from `get_capability`, which the caller destroys.
-    unsafe { destroy(caps) };
-    if old_driver.is_some_and(|v| v != 0) {
-        return Err("DLSS needs a newer driver".to_owned());
-    }
-    if available != Some(1) {
-        return Err(format!(
-            "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {}; \
-             model folder {})",
-            init_result_text(init_result),
-            model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
-        ));
-    }
-    let preset = preset();
-    let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
-    let _ = NGX.set(Ngx {
+    Ok(Ngx {
         capability: get_capability,
         allocate,
         destroy,
@@ -1042,16 +1117,9 @@ pub fn prepare() -> Result<String, String> {
         evaluate,
         release,
         layout,
-        preset,
-        negate_jitter,
-    });
-    Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
-        model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
-        layout.name,
-        if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
-    ))
+        preset: preset(),
+        negate_jitter: parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref()),
+    })
 }
 
 /// `LARP_DLSS_JITTER=negate`, as [`larp_core::switch::word`] reads it.
@@ -1074,6 +1142,7 @@ pub fn mode_picked(picked: u32, answered: u32) {
 /// when the last share goes: the context's, and each host list's that
 /// evaluated it ([`crate::host::HostList::hold`]), let go once it has run.
 struct Feature {
+    ngx: &'static Ngx,
     handle: usize,
     params: usize,
     history: History,
@@ -1113,7 +1182,7 @@ impl History {
 
 impl Drop for Feature {
     fn drop(&mut self) {
-        let Some(ngx) = NGX.get() else { return };
+        let ngx = self.ngx;
         let _held = lock();
         // SAFETY: a handle and a map from the core, used by nothing that is
         // still to run (every list that evaluated it held a share).
@@ -1130,6 +1199,7 @@ impl Drop for Feature {
 
 /// A context the title made.
 struct Context {
+    ngx: Option<&'static Ngx>,
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
@@ -1256,14 +1326,19 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         u => u,
     };
     let (fsr, code) = match upscaler {
-        FSR | DITTO => {
-            let library = if upscaler == DITTO { crate::ffx::Library::Ditto } else { crate::ffx::Library::Amd };
+        FSR | DITTO | HELIX_FSR4 => {
+            let library = match upscaler {
+                DITTO => crate::ffx::Library::Ditto,
+                HELIX_FSR4 => crate::ffx::Library::HelixFsr4,
+                _ => crate::ffx::Library::Amd,
+            };
             let (fsr, code) = crate::fsr::create(library, desc);
             (Some(fsr), code)
         }
         _ => (None, FFX_OK),
     };
     let ctx = Context {
+        ngx: if upscaler == HELIX_DLSS { HELIX_SR.get() } else { NGX.get() },
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
@@ -1429,7 +1504,7 @@ fn perf_quality(ratio: f32) -> i32 {
 /// Makes a feature on `list` for a render size up to `render` and an output
 /// of `output`.
 fn make_feature(
-    ngx: &Ngx,
+    ngx: &'static Ngx,
     ctx: &Context,
     list: *mut c_void,
     render: [u32; 2],
@@ -1510,6 +1585,7 @@ fn make_feature(
         "DLSS: feature made"
     );
     Some(Feature {
+        ngx,
         handle: handle as usize,
         params: params as usize,
         history: History::default(),
@@ -1591,7 +1667,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+    if ctx.ngx.is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -1646,7 +1722,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
-    let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    let Some(ngx) = ctx.ngx else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
@@ -1890,7 +1966,12 @@ mod tests {
 /// The report's line (diagnostics builds): what was counted since the last.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    if NGX.get().is_none() && !crate::fsr::ready(crate::ffx::Library::Amd) && !crate::fsr::ready(crate::ffx::Library::Ditto) {
+    if NGX.get().is_none()
+        && !crate::fsr::ready(crate::ffx::Library::Amd)
+        && !crate::fsr::ready(crate::ffx::Library::Ditto)
+        && !crate::fsr::ready(crate::ffx::Library::HelixDlss)
+        && !crate::fsr::ready(crate::ffx::Library::HelixFsr4)
+    {
         return;
     }
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;

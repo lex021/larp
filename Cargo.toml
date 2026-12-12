@@ -22,6 +22,8 @@ larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
 larp-tracy = { path = "crates/larp-tracy" }
 
+larp-deflate = { path = "crates/larp-deflate" }
+
 # External crates
 anyhow = "1.0.104"
 thiserror = "2.0.21"
@@ -68,9 +70,10 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `larp-hle` and crosses into
-# `larp-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+# Whole-program optimization across crates, including the hot HLE -> GPU path.
+# This favors runtime code quality over build time and peak linker memory.
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),

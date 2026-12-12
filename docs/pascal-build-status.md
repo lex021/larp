@@ -7,6 +7,8 @@ This experimental LARP branch adds a Pascal-compatible rendering path for NVIDIA
 - A selected mesh-shader fallback compacts geometry to an index buffer and evaluates compatible vertex data in a synthesized conventional vertex shader.
 - Compatible indirect mesh work can share argument/index preparation while preserving command order and resource barriers.
 - Shader translation and pipeline handling include Pascal-specific compatibility paths and fixes for generated vertex inputs.
+- The Pascal keyboard launchers enable Corner when the compatible external Meshemu proxy is installed and use the previously drawn pipeline set for startup. Experimental Async Compute is off by default.
+- Set `LARP_CARD_TIMES=1` for per-pass GPU timings. HLX DLSS and HLX FSR 4 use separately installed HelixSR runtimes.
 - PIX marker forwarding and normal PIX attachment remain available. Automatic `CaptureNextFrame` calls and the `LARP_PIX_GPU_CAPTURE` switch are excluded; captures can be initiated manually from PIX.
 
 ## Hardware and measurements

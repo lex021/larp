@@ -434,6 +434,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                 tracing::warn!(
                                     queue = format_args!("{q:#x}"),
                                     ?wait,
+                                    memory = ?wait.now(),
                                     "queues: a wait for a memory value was not met at a present; the queue runs on"
                                 );
                             }
@@ -767,6 +768,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        let translated;
+        let lists = if crate::list::thin_on() {
+            translated = crate::list::thin_submitted(lists);
+            translated.as_slice()
+        } else {
+            lists
+        };
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]

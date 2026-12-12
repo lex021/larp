@@ -45,8 +45,30 @@ set "LARP_PROMPTS=keys"
 set "LARP_MOUSE_CAMERA=direct"
 set "LARP_KEYBOARD_DRIVING=1"
 set "LARP_VEHICLE_AUTO_CENTER=0"
+set "LARP_AMBIENT=0.8"
+set "LARP_AMBIENT_ASIDE=1"
+set "LARP_AMBIENT_LIVE=%LARP_ROOT%\ambient-live.txt"
+if not exist "%LARP_AMBIENT_LIVE%" (
+  >"%LARP_AMBIENT_LIVE%" echo ambient=6
+  >>"%LARP_AMBIENT_LIVE%" echo neutral=2
+  >>"%LARP_AMBIENT_LIVE%" echo chroma=1
+  >>"%LARP_AMBIENT_LIVE%" echo raymiss=1
+  >>"%LARP_AMBIENT_LIVE%" echo specular=0.4
+  >>"%LARP_AMBIENT_LIVE%" echo replaced=0
+  >>"%LARP_AMBIENT_LIVE%" echo self=0.8
+  >>"%LARP_AMBIENT_LIVE%" echo hue=1.6
+  >>"%LARP_AMBIENT_LIVE%" echo calm=0.7
+  >>"%LARP_AMBIENT_LIVE%" echo knee=0
+  >>"%LARP_AMBIENT_LIVE%" echo evsoft=1
+  >>"%LARP_AMBIENT_LIVE%" echo most=12
+  >>"%LARP_AMBIENT_LIVE%" echo night=0.05
+)
 set "LARP_DISPLAY_MODE=borderless"
 set "LARP_PRELOAD_THREADS=high"
+if not defined LARP_MESH_CORNER set "LARP_MESH_CORNER=1"
+if not defined LARP_ASYNC_COMPUTE set "LARP_ASYNC_COMPUTE=0"
+if not defined LARP_PIPELINE_HOLD set "LARP_PIPELINE_HOLD=drawn"
+if not defined LARP_DRIVER_CACHE_OPEN set "LARP_DRIVER_CACHE_OPEN=0"
 
 echo Starting Larp (Series S, Keyboard + Mouse)...
 echo Game:     %LARP_GAME_DIR%

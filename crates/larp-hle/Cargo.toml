@@ -16,6 +16,7 @@ larp-formats.workspace = true
 larp-game.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
+larp-deflate.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
@@ -61,6 +62,8 @@ windows-sys = { workspace = true, features = [
 diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
 # NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).
 aftermath = ["larp-gpu/aftermath"]
+# Available only in the instrumented build made by tools/Build-Pgo.ps1.
+pgo-generate = []
 
 [lints]
 workspace = true

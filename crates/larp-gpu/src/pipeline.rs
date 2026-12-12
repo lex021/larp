@@ -62,6 +62,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// A compute program's role in the Pascal indirect-light stand-in.
+    pub(crate) ambient: Option<crate::ambient::Role>,
     container: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -79,7 +81,7 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table keeps in memory: containers and their bytes,
@@ -93,6 +95,65 @@ pub(crate) fn kept() -> [u64; 4] {
         KEPT[2].load(Relaxed),
         KEPT[3].load(Relaxed),
     ]
+}
+
+pub(crate) fn take_cache_only<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, Arc<V>>, limit: usize,
+) -> Vec<Arc<V>> {
+    map.extract_if(|_, value| Arc::strong_count(value) == 1)
+        .take(limit)
+        .map(|(_, value)| value)
+        .collect()
+}
+
+#[test]
+fn cache_reclaim_is_bounded_and_preserves_live_references() {
+    let active = Arc::new(9);
+    let mut map = HashMap::from([(0, active.clone())]);
+    for i in 1..=1024 {
+        map.insert(i, Arc::new(i));
+    }
+    let removed = take_cache_only(&mut map, 128);
+    assert_eq!(removed.len(), 128);
+    assert_eq!(map.len(), 897);
+    assert!(Arc::ptr_eq(map.get(&0).unwrap(), &active));
+    for _ in 0..16 {
+        drop(take_cache_only(&mut map, 128));
+    }
+    assert_eq!(map.len(), 1);
+    drop(active);
+    assert_eq!(take_cache_only(&mut map, 128).len(), 1);
+    assert!(map.is_empty());
+}
+
+fn trim_shaders(limit: usize) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let removed = {
+        let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shaders.as_mut() else { return 0 };
+        let removed = take_cache_only(map, limit);
+        for shader in &removed {
+            KEPT[0].fetch_sub(1, Relaxed);
+            KEPT[1].fetch_sub(shader.container.len() as u64, Relaxed);
+            if let Some(Some(t)) = shader.translated.get() {
+                KEPT[2].fetch_sub(1, Relaxed);
+                KEPT[3].fetch_sub(t.host.dxil.len() as u64, Relaxed);
+            }
+        }
+        removed
+    };
+    removed.len()
+}
+
+pub(crate) fn trim_inactive_caches(limit: usize) {
+    if !make::cache_trim_allowed() {
+        return;
+    }
+    let pipelines = make::trim_inactive(limit);
+    let shaders = trim_shaders(limit);
+    if pipelines != 0 || shaders != 0 {
+        tracing::info!(pipelines, shaders, "memory maintenance: released cache-only pipeline and shader entries");
+    }
 }
 
 /// The shared container for `bytes`.
@@ -112,6 +173,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -168,6 +230,7 @@ impl Shader {
                     translated: OnceLock::from(Some(translated)),
                     quad: OnceLock::new(),
                     mesh: OnceLock::new(),
+                    ambient: None,
                 });
                 let compute = make_stage("compute", native_half(cs, programs));
                 let vertex = make_stage("vertex", Translated {
@@ -204,6 +267,7 @@ impl Shader {
                     translated: OnceLock::from(Some(native_half(host, programs))),
                     quad: OnceLock::new(),
                     mesh: OnceLock::new(),
+                    ambient: None,
                 });
                 Ok([stage("compute", indices, programs.clone()), stage("vertex", vertex, programs)])
             };
@@ -226,6 +290,7 @@ impl Shader {
                 translated: OnceLock::from(Some(native_half(shader, programs))),
                 quad: OnceLock::new(),
                 mesh: OnceLock::new(),
+                ambient: None,
             });
             host::HostPipeline::new(&[compute], None, false).ok_or_else(|| "host refused the compute pipeline".to_owned())
         };
@@ -274,6 +339,9 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        if !without && applied.is_none() {
+                            let _ = crate::shader_replace::apply_optimized(&self.hash, self.stage, &mut t.host);
+                        }
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -481,6 +549,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
+        ambient: None,
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
@@ -648,6 +717,8 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// The one indirect DoF composite currently proven safe to skip.
+    dof_composite: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -691,6 +762,17 @@ pub(crate) fn shaders(this: This) -> &'static [Arc<Shader>] {
 
 pub(crate) fn unavailable(this: This) -> &'static str {
     if this.is_null() { "no title pipeline is bound" } else { pipeline(this).host.unavailable() }
+}
+
+/// Non-blocking peek of a title pipeline's host pipeline: returns `Some` only
+/// if it is already made, without queuing, waiting, or advancing drop tracking.
+/// Used by read-only draw probes so a single draw call never invokes
+/// [`make::ready`] twice before `prepare`.
+pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::peek(&pipeline(this).host)
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
@@ -744,7 +826,26 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+/// Optional runtime override from the Pascal lighting file's `skip=` key.
+/// The normal path never takes this lock unless that feature was requested.
+static LIVE_SKIP_HASHES: Mutex<Option<Vec<String>>> = Mutex::new(None);
+static LIVE_SKIP_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_live_skips(value: &str) {
+    let parsed = parse_skip_hashes(value);
+    *LIVE_SKIP_HASHES.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed);
+    LIVE_SKIP_SET.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<String> {
+    if LIVE_SKIP_SET.load(std::sync::atomic::Ordering::Acquire) {
+        let live = LIVE_SKIP_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+        let hashes = live.as_ref()?;
+        return shaders
+            .iter()
+            .find(|shader| hashes.contains(&shader.hash))
+            .map(|shader| shader.hash.clone());
+    }
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
@@ -756,11 +857,16 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+        .map(|shader| shader.hash.clone())
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+}
+
+/// Whether this pipeline is the indirect in-place depth-of-field composite.
+pub(crate) fn is_dof_composite(this: This) -> bool {
+    !this.is_null() && pipeline(this).dof_composite
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -836,6 +942,12 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     }))
 }
 
+fn of_dof_composite(shaders: &[Arc<Shader>]) -> bool {
+    shaders
+        .iter()
+        .any(|shader| crate::dof::is_composite_indirect_blend(&shader.hash))
+}
+
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     graphics: Option<Arc<host::GraphicsState>>,
@@ -846,6 +958,7 @@ fn hand_out(
     tracing::trace!(?shaders, "pipeline: created");
     let host = make::Pending::new(shaders.clone(), graphics);
     let builder = of_builder(&shaders);
+    let dof_composite = of_dof_composite(&shaders);
     // The structure builder's are never made; every other is queued for
     // the workers now, and listed for the next start.
     let host = if builder || shaders.is_empty() {
@@ -864,6 +977,7 @@ fn hand_out(
         host,
         quad,
         builder,
+        dof_composite,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1062,12 +1176,32 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+mod catalog;
 mod created;
 pub(crate) mod host;
 mod known;
 mod make;
 mod manifest;
 pub(crate) mod samplers;
+
+/// Whether startup should create cache-hit graphics PSOs during the menu
+/// hold, warming the NVIDIA driver's per-executable disk cache before play.
+/// This can lengthen the menu warm on a cold driver cache; `=0` keeps the
+/// current skip-on-disk behavior.
+pub(crate) fn driver_cache_open_at_menu() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = !std::env::var("LARP_DRIVER_CACHE_OPEN").is_ok_and(|value| {
+            matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        if enabled {
+            tracing::info!(
+                "LARP_DRIVER_CACHE_OPEN: cached graphics PSOs are created during the startup menu hold to warm the driver's cache"
+            );
+        }
+        enabled
+    }) && make::holding_input()
+}
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1089,6 +1223,7 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub use make::configure_preload_threads;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
@@ -1106,6 +1241,12 @@ pub fn feed_watchdog_at(at: usize) {
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {
     make::holding_input()
+}
+
+/// When the title got its input, the hold above over
+/// (`make::input_given_at`); `None` before.
+pub fn input_given_at() -> Option<std::time::Instant> {
+    make::input_given_at()
 }
 
 /// Holds the calling title thread until every queued pipeline is made
