@@ -5,6 +5,7 @@ This experimental LARP branch adds a Pascal-compatible rendering path for NVIDIA
 ## Changes in this branch
 
 - A selected mesh-shader fallback compacts geometry to an index buffer and evaluates compatible vertex data in a synthesized conventional vertex shader.
+- Eligible one-record compute fallback calls prepare 4, then 8 or 16 arguments only as consecutive addresses confirm the stride. The [adaptive window analysis](performance-audit.md) documents the synthetic trade-off; no new gameplay result is claimed.
 - Compatible indirect mesh work can share argument/index preparation while preserving command order and resource barriers.
 - Shader translation and pipeline handling include Pascal-specific compatibility paths and fixes for generated vertex inputs.
 - The Pascal keyboard launchers enable Corner when the compatible external Meshemu proxy is installed and use the previously drawn pipeline set for startup. Experimental Async Compute is off by default.

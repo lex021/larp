@@ -26,6 +26,21 @@ class ArgumentWindowsTest(unittest.TestCase):
     def test_unused_prefetch_can_reserve_budget(self):
         self.assertEqual(budget_example(), (1 << 27, [1, 1], [1, 2, 0]))
 
+    def test_adaptive_limits_prefetch_on_repeated_short_bursts(self):
+        calls = scenarios()["bursts-of-four"]
+        fixed = simulate(calls, 16)
+        adaptive = simulate(calls, None)
+        self.assertEqual((fixed.dispatches, fixed.unused), (192, 896))
+        self.assertEqual((adaptive.dispatches, adaptive.unused), (192, 128))
+
+    def test_adaptive_still_reaches_deep_windows_on_a_long_stream(self):
+        work = simulate(scenarios()["sequential"], None)
+        self.assertEqual((work.dispatches, work.reused, work.unused), (20, 236, 14))
+
+    def test_adaptive_relearns_after_epoch_changes(self):
+        work = simulate(scenarios()["epoch-every-eight"], None)
+        self.assertEqual((work.dispatches, work.unused), (128, 192))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,10 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod mesh_window;
+
+use mesh_window::Cadence;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -870,7 +874,6 @@ impl Drop for State {
 const MESH_OUTPUT_BYTES: u64 = 32 * 1024 * 1024;
 // Keep the same per-list scratch ceiling as the two-record path: 2 × 8 MiB.
 const MESH_BATCH_BYTES: u64 = 16 * 1024 * 1024;
-const MESH_WINDOW_RECORDS: u64 = 16;
 const MESH_WINDOW_STREAMS: usize = 4;
 static MESH_WINDOW_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -890,31 +893,8 @@ struct MeshArgumentWindow {
     source: std::sync::Weak<crate::shadow::Shadow>,
     limits: [u32; 3],
     last: u64,
-    step: u32,
+    cadence: Cadence,
     queued: Option<(ID3D12Resource, u64, u32)>,
-}
-
-/// A forward jump can land inside the already prepared records, provided
-/// it lands on the original stride and stays inside the prepared window.
-fn mesh_window_jump(distance: u64, step: u32, available: u32) -> Option<u32> {
-    let step = u64::from(step);
-    if step == 0 || distance == 0 || !distance.is_multiple_of(step) {
-        return None;
-    }
-    let passed = distance / step - 1;
-    (passed < u64::from(available)).then_some(passed as u32)
-}
-
-#[test]
-fn mesh_window_reuses_aligned_forward_jumps() {
-    assert_eq!(mesh_window_jump(16, 16, 4), Some(0));
-    assert_eq!(mesh_window_jump(48, 16, 4), Some(2));
-    assert_eq!(mesh_window_jump(64, 16, 4), Some(3));
-    assert_eq!(mesh_window_jump(80, 16, 4), None);
-    assert_eq!(mesh_window_jump(20, 16, 4), None);
-    assert_eq!(mesh_window_jump(16, 16, 0), None);
-    assert_eq!(mesh_window_jump(0, 16, 4), None);
-    assert_eq!(mesh_window_jump(16, 0, 4), None);
 }
 
 #[derive(Clone, Copy)]
@@ -6887,17 +6867,16 @@ impl State {
         }
         let mut window = MeshArgumentWindow {
             refresh, epoch, source: std::sync::Arc::downgrade(source), limits,
-            last: address, step: 0, queued: None,
+            last: address, cadence: Cadence::default(), queued: None,
         };
-        let mut repeated_stride = false;
         if let Some(previous) = previous {
             let distance = address.checked_sub(previous.last);
             if let Some((commands, offset, left)) = previous.queued
-                && let Some(passed) = distance.and_then(|distance| mesh_window_jump(distance, previous.step, left))
+                && let Some((passed, cadence)) = previous.cadence.reuse(distance, left)
             {
                 let at = offset + u64::from(passed) * u64::from(crate::indirect::MESH_RECORD_BYTES);
                 let remaining = left - passed - 1;
-                window.step = previous.step;
+                window.cadence = cadence;
                 if remaining > 0 {
                     window.queued = Some((commands.clone(), at + u64::from(crate::indirect::MESH_RECORD_BYTES), remaining));
                 }
@@ -6908,38 +6887,29 @@ impl State {
                 windows.push(window);
                 return Some((commands, at));
             }
-            let step = distance.and_then(|d| u32::try_from(d).ok())
-                .filter(|&d| (12..=256).contains(&d) && d.is_multiple_of(4));
-            if let Some(step) = step {
-                window.step = step;
-                repeated_stride = step == previous.step;
-            }
+            window.cadence = previous.cadence.observe(distance);
         }
         let [groups, vertices, threads] = limits;
-        if repeated_stride {
-            let capacity = remaining.min(source.left(address));
-            let records = (capacity / u64::from(window.step)).min(MESH_WINDOW_RECORDS) as u32;
-            if records > 1 {
-                let bytes = u64::from(records) * u64::from(window.step);
-                source.refresh(list, address, bytes, Ask::sized(Who::Indirect, bytes));
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
-                if let Some((commands, offset)) = crate::indirect::mesh_arguments(
-                    list, (&source.buffer, source.offset(address)), None,
-                    [window.step, records, groups, vertices, threads], None, true,
-                ) {
-                    if crate::cardzones::times() {
-                        MESH_WINDOW_COUNTS[1].fetch_add(1, Ordering::Relaxed);
-                    }
-                    window.queued = Some((commands.clone(), offset + u64::from(crate::indirect::MESH_RECORD_BYTES), records - 1));
-                    windows.push(window);
-                    static FIRST_WINDOW: std::sync::Once = std::sync::Once::new();
-                    FIRST_WINDOW.call_once(|| tracing::info!(
-                        records, step = bytes / u64::from(records),
-                        "Pascal mesh: consecutive single-record arguments prepared together"
-                    ));
-                    return Some((commands, offset));
+        if let Some((step, records)) = window.cadence.prepare(remaining.min(source.left(address))) {
+            let bytes = u64::from(records) * u64::from(step);
+            source.refresh(list, address, bytes, Ask::sized(Who::Indirect, bytes));
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            if let Some((commands, offset)) = crate::indirect::mesh_arguments(
+                list, (&source.buffer, source.offset(address)), None,
+                [step, records, groups, vertices, threads], None, true,
+            ) {
+                if crate::cardzones::times() {
+                    MESH_WINDOW_COUNTS[1].fetch_add(1, Ordering::Relaxed);
                 }
+                window.queued = Some((commands.clone(), offset + u64::from(crate::indirect::MESH_RECORD_BYTES), records - 1));
+                windows.push(window);
+                static FIRST_WINDOW: std::sync::Once = std::sync::Once::new();
+                FIRST_WINDOW.call_once(|| tracing::info!(
+                    records, step,
+                    "Pascal mesh: consecutive single-record arguments prepared together in an adaptive window"
+                ));
+                return Some((commands, offset));
             }
         }
         windows.push(window);
