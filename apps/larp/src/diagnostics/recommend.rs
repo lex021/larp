@@ -47,7 +47,7 @@ pub fn run(exe: Option<&Path>, apply: bool, heap: Option<Option<u32>>) -> Result
     let hw = recommend::hardware();
     let proposal = recommend::propose(hw, heap);
     println!("this PC        {}", recommend::hardware_line(hw));
-    if let Some(line) = cpu_line(crate::header::cpu_name().as_deref()) {
+    if let Some(line) = cpu_line(crate::diagnostics::header::cpu_name().as_deref()) {
         println!("{line}");
     }
     println!("class          {:?}, {:?}", proposal.family, proposal.tier);

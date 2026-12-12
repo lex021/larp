@@ -115,7 +115,7 @@ impl At {
         // SAFETY: the thread's block of the title's and its fields; the
         // title's function of no argument.
         unsafe {
-            let block = crate::hooks::title_tls_block();
+            let block = crate::runtime::hooks::title_tls_block();
             if get::<u8>(block + g.tls_thread_id_set) != 1 {
                 put::<u8>(block + g.tls_thread_id_set, 1);
                 let id = self.call0(self.c.calls.thread_id);
@@ -515,7 +515,7 @@ extern "system" fn set_a_sampled(entry: u64, xy: u64, a: u64, b: u64) -> u64 {
 /// through their readback buffers, so a build with no table, or an image
 /// whose entries are not the code the table names, is an error that stops
 /// the run. In diagnostics builds the check's read points are detoured. Call before the title runs, after
-/// [`crate::mips::install`].
+/// [`crate::runtime::mips::install`].
 pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.copy_back) else {
         return Err("no table of the copies back's functions for this build (copies back): the textures the card \

@@ -1586,7 +1586,7 @@ extern "system" fn readback_once() -> u64 {
         // 0x1401237C5: byte +0x121A4 of the context at +0x12A8 of the
         // thread's block of the title's := 1, as the title writes it
         // before its reads.
-        put::<u8>(get::<usize>(crate::hooks::title_tls_block() + 0x12A8) + 0x121A4, 1);
+        put::<u8>(get::<usize>(crate::runtime::hooks::title_tls_block() + 0x12A8) + 0x121A4, 1);
         // 0x1401237E6: every texel through the item's reader (vt+0).
         let texel: extern "system" fn(usize, usize, u64, u64, u64, u64, u64, u64, u64) -> u64 =
             std::mem::transmute(get::<usize>(get::<usize>(item)));
@@ -2631,7 +2631,7 @@ extern "system" fn wind_levels(entry: u64) -> u64 {
 /// serves mip levels and loaded textures only under handles, so a build
 /// with no table, or an image whose entries are not the code the table
 /// names, is an error that stops the run. Call before the title runs, after
-/// [`crate::hooks::stream_pager`].
+/// [`crate::runtime::hooks::stream_pager`].
 pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     let Some(m) = larp_game::mips::mips(blake3_hex) else {
         return Err("no table of mip streaming's functions for this build (mips): the layer serves mip levels only \

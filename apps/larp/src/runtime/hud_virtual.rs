@@ -80,7 +80,7 @@ pub fn resetting() {
         (settings.add(0x1ec) as *mut u32).write_unaligned(stage.0);
         (settings.add(0x1f0) as *mut u32).write_unaligned(stage.1);
         (*(pool_address().unwrap() as *const std::sync::atomic::AtomicU32))
-            .fetch_max(crate::hooks::ui_pool_bytes_for_layout(stage, output), Ordering::AcqRel);
+            .fetch_max(crate::runtime::hooks::ui_pool_bytes_for_layout(stage, output), Ordering::AcqRel);
         current.store(desired, Ordering::Release);
         larp_hle::modules::d3d12x::set_active_virtual_size(stage);
         RECREATE_UI.store(1, Ordering::Release);

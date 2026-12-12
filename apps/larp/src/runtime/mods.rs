@@ -68,7 +68,7 @@ fn mfg_asked() -> bool {
 /// (`0xBAD00001`) and holds the menu at 2x. `LARP_MFG_UNLOCKER=0` (or
 /// `false`, `off`, `no`) keeps this out.
 fn mfg_installed() -> Option<PathBuf> {
-    let found = crate::fgtools::found().unlocker.clone();
+    let found = crate::platform::fgtools::found().unlocker.clone();
     installed_unlocker(
         found,
         larp_hle::mfg::explicitly_off(),
@@ -301,7 +301,7 @@ pub fn load_mfg() {
 /// and before the host device is made. Without OptiScaler and without an
 /// external unlocker nothing is done.
 fn note_fg_tools() {
-    let found = crate::fgtools::found();
+    let found = crate::platform::fgtools::found();
     let unlocker = larp_hle::mfg::external_loaded();
     if found.optiscaler.is_none() && !unlocker {
         return;
@@ -311,9 +311,9 @@ fn note_fg_tools() {
     }
     let backend = std::env::var("LARP_FG_BACKEND").ok().filter(|v| !v.trim().is_empty());
     let streamline = larp_hle::slfg::find_runtime();
-    let plan = crate::fgtools::plan(
+    let plan = crate::platform::fgtools::plan(
         found.optiscaler.as_ref().map(|(_, ini)| ini.as_ref()),
-        crate::fgtools::Run {
+        crate::platform::fgtools::Run {
             unlocker,
             arch: larp_hle::mfg::arch(),
             backend: backend.as_deref(),
@@ -322,8 +322,8 @@ fn note_fg_tools() {
     );
     for (level, line) in &plan.lines {
         match level {
-            crate::fgtools::Level::Info => tracing::info!("{line}"),
-            crate::fgtools::Level::Warn => tracing::warn!("{line}"),
+            crate::platform::fgtools::Level::Info => tracing::info!("{line}"),
+            crate::platform::fgtools::Level::Warn => tracing::warn!("{line}"),
         }
     }
     if plan.streamline {
@@ -494,7 +494,7 @@ pub fn load_mods() {
 /// own), and `mods\`, in that order. `host` (from `host_name::apply`,
 /// called before anything else that can load a mod) is dropped, and the main
 /// module's real name back, when they are loaded.
-pub fn load_all(host: crate::host_name::Guard) {
+pub fn load_all(host: crate::platform::host_name::Guard) {
     load_mfg();
     note_fg_tools();
     load_winmm(host.shown_as());

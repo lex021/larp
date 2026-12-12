@@ -1,5 +1,5 @@
 //! Exports the two data symbols the D3D12 loader reads to pick the Agility
-//! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
+//! SDK's runtime (`src/platform/agility.rs`), and compiles the replacement shaders.
 //!
 //! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 /// The commit the program is built from, for the first line of its log
-/// (`src/header.rs`): `LARP_COMMIT` where the build sets it (a source
+/// (`src/diagnostics/header.rs`): `LARP_COMMIT` where the build sets it (a source
 /// archive has no repository), else what git says of the checkout, with
 /// `-dirty` when tracked files differ from it. "unknown" without either.
 fn source_commit() {
@@ -81,7 +81,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
         // not while Windows starts the process: mods that read the host's
-        // name then see `LARP_HOST_NAME` (`src/host_name.rs`).
+        // name then see `LARP_HOST_NAME` (`src/platform/host_name.rs`).
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.

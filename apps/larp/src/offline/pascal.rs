@@ -57,7 +57,7 @@ pub fn audit(
 }
 
 fn locate_shaders(archive: &Path, hashes: &BTreeSet<String>) -> Result<()> {
-    if std::fs::metadata(archive)?.len() > crate::shader::MAX_FILE {
+    if std::fs::metadata(archive)?.len() > crate::offline::shader::MAX_FILE {
         bail!("shader archive exceeds the offline reader's file limit");
     }
     let bytes = std::fs::read(archive).with_context(|| format!("reading {}", archive.display()))?;

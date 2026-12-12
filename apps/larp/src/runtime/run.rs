@@ -247,17 +247,17 @@ pub fn run(
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
-                crate::hud_virtual::install(image.base(), &hash, &original, res)?;
+                crate::runtime::hud_virtual::install(image.base(), &hash, &original, res)?;
                 size
             } else {
                 (3840, 2160)
             };
             // SAFETY: the mapped image is live and no title thread has started.
-            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
+            unsafe { crate::runtime::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
-            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+            crate::runtime::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }
     } else if matches!(console, Console::SeriesS) {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
@@ -272,57 +272,57 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
-    crate::subrender::recording_threads(&hash, image.base());
+    crate::runtime::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
-    crate::hooks::constant_uploads(&hash, image.base());
-    crate::hooks::fence_wait(&hash, image.base());
-    crate::hooks::audio_mix_unlock(&hash, image.base());
-    crate::hooks::spatial_audio_init(&hash, image.base());
-    crate::hooks::capacities(&hash, image.base());
-    crate::hooks::range_allocator(&hash, image.base());
-    crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
-    crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::streamed_final(&hash, image.base());
-    crate::hooks::render_phases(&hash, image.base());
-    crate::hooks::render_phases_create(&hash, image.base());
-    crate::hooks::reflex(&hash, image.base());
-    crate::hooks::global_tables(&hash, image.base());
-    crate::hooks::descriptor_tables(&hash, image.base());
-    crate::hooks::wcheap_final(&hash, image.base());
+    crate::runtime::hooks::constant_uploads(&hash, image.base());
+    crate::runtime::hooks::fence_wait(&hash, image.base());
+    crate::runtime::hooks::audio_mix_unlock(&hash, image.base());
+    crate::runtime::hooks::spatial_audio_init(&hash, image.base());
+    crate::runtime::hooks::capacities(&hash, image.base());
+    crate::runtime::hooks::range_allocator(&hash, image.base());
+    crate::runtime::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::runtime::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    crate::runtime::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::runtime::hooks::streamed_final(&hash, image.base());
+    crate::runtime::hooks::render_phases(&hash, image.base());
+    crate::runtime::hooks::render_phases_create(&hash, image.base());
+    crate::runtime::hooks::reflex(&hash, image.base());
+    crate::runtime::hooks::global_tables(&hash, image.base());
+    crate::runtime::hooks::descriptor_tables(&hash, image.base());
+    crate::runtime::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
     if larp_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
-        && crate::hooks::frame_reset_for_hud(image.base(), &mode)
+        && crate::runtime::hooks::frame_reset_for_hud(image.base(), &mode)
     {
-        crate::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
+        crate::runtime::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
     }
-    crate::hooks::view_pool_free(&hash, image.base());
-    crate::hooks::stream_band_choice(&hash, image.base());
-    crate::hooks::settings(&hash, image.base());
-    crate::hooks::lod_scale(&hash, image.base());
-    crate::hooks::first_person(&hash, image.base());
+    crate::runtime::hooks::view_pool_free(&hash, image.base());
+    crate::runtime::hooks::stream_band_choice(&hash, image.base());
+    crate::runtime::hooks::settings(&hash, image.base());
+    crate::runtime::hooks::lod_scale(&hash, image.base());
+    crate::runtime::hooks::first_person(&hash, image.base());
     // The vignette switch (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::screenfx::install(&hash, image.base()) };
     // The gameplay camera's field of view (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
-    crate::hooks::rain_height_range(&hash, image.base());
+    crate::runtime::hooks::rain_height_range(&hash, image.base());
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
-    crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::runtime::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
-    crate::hooks::mip_counts(&hash, image.base());
+    crate::runtime::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
-    crate::hooks::speech(&hash, image.base());
-    crate::hooks::video_planes(&hash, image.base());
-    crate::heap_events::heap_events(&hash, image.base());
+    crate::runtime::hooks::speech(&hash, image.base());
+    crate::runtime::hooks::video_planes(&hash, image.base());
+    crate::diagnostics::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
@@ -508,7 +508,7 @@ mod preload_threads_tests {
 /// (`XboxBvhBuilder.dll`) go to `larp_gpu::bvh`, which answers the prebuild with the host's
 /// sizes and the build, rehydrate and copy calls with host structures alone (the prebuild with
 /// the DLL's own when the host has no ray tracing), and the title's structure memory is the
-/// layer's buffers (`crate::hooks::bvh_memory`). Only if all four imports are there and both
+/// layer's buffers (`crate::runtime::hooks::bvh_memory`). Only if all four imports are there and both
 /// memory functions are detoured; else no import is touched (a detour placed runs the function
 /// as it was), and nothing builds the title's structures.
 fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
@@ -528,7 +528,7 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
         tracing::warn!("hook: none for the ray-tracing structure builder: no bound import {missing}");
         return Ok(());
     }
-    if !crate::hooks::bvh_memory(hash, image.base()) {
+    if !crate::runtime::hooks::bvh_memory(hash, image.base()) {
         tracing::warn!("hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured");
         return Ok(());
     }
@@ -556,7 +556,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     if !dlss::wanted() {
         if let Some(mode) = mode {
-            crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
+            crate::runtime::hooks::upscaler_mode_pick_only(image.base(), &mode);
         }
         return Ok(());
     }
@@ -564,7 +564,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         println!("dlss           not used: {why}");
         dlss::not_used(why);
         if let Some(mode) = mode {
-            crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
+            crate::runtime::hooks::upscaler_mode_pick_only(image.base(), &mode);
         }
     };
     let Some(mode) = mode else {
@@ -614,9 +614,9 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         image.hook_import(DLL, symbol, entry)?;
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
-    if crate::hooks::upscaler_mode(image.base(), &mode) {
+    if crate::runtime::hooks::upscaler_mode(image.base(), &mode) {
         // Frame generation goes by the upscaler dispatch's inputs.
-        crate::hooks::camera_source(hash, image.base());
+        crate::runtime::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
         // ready, AMD's where its runtime loads (`larp_hle::ffx::prepare`).
         for line in larp_hle::dlssfg::prepare() {

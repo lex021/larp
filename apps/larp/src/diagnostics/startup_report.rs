@@ -51,7 +51,7 @@ pub(crate) fn run(log: Option<PathBuf>) -> Result<()> {
         bytes.len() as u64 <= MAX_LOG_BYTES,
         "startup log is larger than 64 MiB"
     );
-    print!("{}", summarize(&crate::ziplogs::decode_text(&bytes))?);
+    print!("{}", summarize(&crate::diagnostics::ziplogs::decode_text(&bytes))?);
     Ok(())
 }
 

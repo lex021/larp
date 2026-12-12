@@ -1,7 +1,7 @@
 # Launcher
 
-- Start with [the CLI](src/main.rs) for argument parsing and
-  [startup](src/run.rs) for image mapping, import binding, and execution.
+- Start with [the CLI](src/cli.rs) for argument parsing and
+  [startup](src/runtime/run.rs) for image mapping, import binding, and execution.
   `larp run` can exercise mapping and binding without running the title.
   The execution path is selected by `--execute`.
 - For changes to paths or defaults, check the CLI and environment precedence.

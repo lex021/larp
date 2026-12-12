@@ -18,7 +18,25 @@ The root [Cargo.toml](../Cargo.toml) defines a Rust workspace containing `apps/*
 | [`larp-formats`](../crates/larp-formats/src/lib.rs) | Pure platform data-format transformations: texture layouts in [`texture.rs`](../crates/larp-formats/src/texture.rs), BCPack in [`bcpack.rs`](../crates/larp-formats/src/bcpack.rs), and XMA in [`xma.rs`](../crates/larp-formats/src/xma.rs). |
 | [`larp-pipeline`](../crates/larp-pipeline/src/lib.rs) | Deterministic offline converters and content-addressed caching of their outputs. |
 | [`larp-game`](../crates/larp-game/src/lib.rs) | Title-specific build identification, container formats, settings and hook definitions. |
+| [`larp-deflate`](../crates/larp-deflate/src/lib.rs) | Native DEFLATE backend; the vendored libdeflate source remains in `third-party/`. |
 | [`larp-tracy`](../crates/larp-tracy/src/lib.rs) | Optional profiling instrumentation shared across subsystems. |
+
+## Launcher modules
+
+| Path | Responsibility |
+| --- | --- |
+| [`src/main.rs`](../apps/larp/src/main.rs) and [`src/cli.rs`](../apps/larp/src/cli.rs) | Process setup and dispatch; command definitions and argument validation. |
+| [`src/runtime/`](../apps/larp/src/runtime/mod.rs) | Title startup, live hooks and compatibility adapters. |
+| [`src/platform/`](../apps/larp/src/platform/mod.rs) | Host runtime selection, driver settings and Windows integration. |
+| [`src/diagnostics/`](../apps/larp/src/diagnostics/mod.rs) | Startup information, recommendations, heap events and log reports. |
+| [`src/offline/`](../apps/larp/src/offline/mod.rs) | PE/shader inspection, translation and `pascal-audit`, without launching the title. |
+
+## Build, tools and assets
+
+- Keep the Cargo manifest, lockfile, Rust toolchain and formatting config at the repository root. The Nix/direnv entry points and `.larp-root` stay there as well: they configure or identify the workspace rather than the launcher crate.
+- Cargo build scripts stay with their packages. The launcher build script compiles [replacement shaders](../shaders/replace/README.md) and reads [shaders/](../shaders/); it does not consume the developer tools below.
+- [`docs/pascal/`](pascal/build-status.md) contains branch status and the [frame-budget plan](pascal/frame-budget-plan.md). [`tools/pascal/materials.py`](../tools/pascal/materials.py) is the companion archive-inspection helper. [`tools/benchmarks/`](../tools/benchmarks/) holds standalone microbenchmarks; [`tools/measure/`](../tools/measure/ANALYZE.md) holds measurement and analysis tooling. [`tools/Build-Pgo.ps1`](../tools/Build-Pgo.ps1) remains the Windows PGO build entry point.
+- Platform scripts stay under [`linux/`](linux.md) and documented Windows launchers under [`docs/launchers/`](launchers/README.md). Game archives, SDK binaries, captures and build outputs are not source inputs to commit; keep them outside the tracked tree.
 
 ## How the pieces fit together
 
@@ -26,7 +44,7 @@ The root [Cargo.toml](../Cargo.toml) defines a Rust workspace containing `apps/*
 - `larp-pe` reads image metadata. `larp-loader` handles native loading and import binding; `larp-hle` supplies console API implementations and decides which host imports are allowed. Keep parsing separate from runtime side effects.
 - Graphics calls cross into `larp-gpu`. Shader translation is a separate concern in `larp-shader`; pure format transformations belong in `larp-formats`. Do not assume the offline conversion cache in `larp-pipeline` is the same as the GPU's runtime pipeline or shader caches.
 - The `larp-hle` DirectStorage submit-capacity benchmark and the limits of its measurements are described in [the benchmark guide](dstorage-submit-benchmark.md).
-- For offline `larp translate`, `LARP_HOST_MAX_WAVE=32` selects the 32-lane host path and `LARP_HOST_NVIDIA=1` enables NVIDIA-specific shader emission. These are translation overrides; they do not replace runtime GPU detection in `larp-gpu` (`apps/larp/src/translate.rs:180-190`).
+- For offline `larp translate`, `LARP_HOST_MAX_WAVE=32` selects the 32-lane host path and `LARP_HOST_NVIDIA=1` enables NVIDIA-specific shader emission. These are translation overrides; they do not replace runtime GPU detection in `larp-gpu` ([`translate.rs`](../apps/larp/src/offline/translate.rs)).
 - Title-specific behavior belongs in `larp-game` where appropriate. Profiling instrumentation is exposed through `larp-tracy` and the corresponding build feature.
 
 ## Choosing a first change

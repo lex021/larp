@@ -1,5 +1,5 @@
 //! Standalone mapping benchmark. From the repository root run
-//! `rustc --edition 2024 -O tools/descriptor_locks.rs -o descriptor_locks.exe`
+//! `rustc --edition 2024 -O tools/benchmarks/descriptor_locks.rs -o descriptor_locks.exe`
 //! and run the executable to print CSV. No GPU or game files are needed.
 //!
 //! Patterns 0 through 4 exercise sequential, random, colliding strides,

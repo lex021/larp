@@ -9,7 +9,7 @@
 //! `settings.ini`. Nothing else is read or kept: no names, no network, and
 //! the token request still fails exactly as before.
 //!
-//! The data folder is per title (`<data>/<TITLE ID>/`, `apps/larp/src/run.rs`)
+//! The data folder is per title (`<data>/<TITLE ID>/`, `apps/larp/src/runtime/run.rs`)
 //! and a title reports its achievements under its one service config id, so
 //! the achievement id alone is the key.
 //!

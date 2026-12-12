@@ -316,15 +316,15 @@ mod tests {
     #[test]
     fn module_file_name_follows_and_comes_back() {
         let before = module_file_name();
-        let profile = crate::nvprofile::own_name();
+        let profile = crate::platform::nvprofile::own_name();
         let folder = &before[..before.rfind('\\').map_or(0, |i| i + 1)];
         {
             let _renamed = rename_main_module("larp-host-test.exe").expect("main module entry");
             assert_eq!(module_file_name(), format!("{folder}larp-host-test.exe"));
             assert_eq!(profile, &before[folder.len()..]);
-            assert_ne!(profile, crate::nvprofile::own_name());
-            let unmasked = crate::advisor::heap_fix_for(Some(std::path::Path::new(&before)));
-            let masked = crate::advisor::heap_fix_for(None);
+            assert_ne!(profile, crate::platform::nvprofile::own_name());
+            let unmasked = crate::platform::advisor::heap_fix_for(Some(std::path::Path::new(&before)));
+            let masked = crate::platform::advisor::heap_fix_for(None);
             assert!(unmasked.contains(&before), "{unmasked}");
             assert!(!unmasked.contains("larp-host-test.exe"), "{unmasked}");
             assert!(masked.contains("larp-host-test.exe"), "{masked}");

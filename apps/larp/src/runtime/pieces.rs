@@ -54,7 +54,7 @@ fn at() -> &'static At {
 }
 
 /// Whether the write-combined heap's events of a lock and of a creation
-/// are told (`crate::hooks::wcheap_final` placed the detours they go with).
+/// are told (`crate::runtime::hooks::wcheap_final` placed the detours they go with).
 static WCHEAP_LOCKS: AtomicBool = AtomicBool::new(false);
 static WCHEAP_CREATES: AtomicBool = AtomicBool::new(false);
 
@@ -122,7 +122,7 @@ extern "system" fn create(buf: usize, init: usize) -> u64 {
         if init == 0 { (true, false) } else { unsafe { (get::<u64>(init + 0x10) == 0, get::<u64>(init) != 0) } };
     if wcheap {
         // SAFETY: as above; its bind and mem_flags are set before the call.
-        let before = unsafe { crate::hooks::resource_at(buf as *const u8) };
+        let before = unsafe { crate::runtime::hooks::resource_at(buf as *const u8) };
         larp_hle::wcheap::creating(before.bind, before.mem_flags, allocates, data);
     }
     // SAFETY: as above.
@@ -130,7 +130,7 @@ extern "system" fn create(buf: usize, init: usize) -> u64 {
     if wcheap {
         if ok {
             // SAFETY: as above.
-            let resource = unsafe { crate::hooks::resource_at(buf as *const u8) };
+            let resource = unsafe { crate::runtime::hooks::resource_at(buf as *const u8) };
             if allocates {
                 larp_hle::wcheap::created(resource, data);
             } else {
@@ -419,7 +419,7 @@ extern "system" fn lock(lock: usize) -> u64 {
     let ok = unsafe { lock_resource(lock) };
     if ok && WCHEAP_LOCKS.load(Ordering::Relaxed) {
         // SAFETY: as above.
-        larp_hle::wcheap::locked(unsafe { crate::hooks::lock_at(lock as *const u8) });
+        larp_hle::wcheap::locked(unsafe { crate::runtime::hooks::lock_at(lock as *const u8) });
     }
     u64::from(ok)
 }

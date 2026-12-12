@@ -365,7 +365,7 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         let cave = base + SETTINGS_CAVE as usize;
         let stock_copy = (copy as *const [u8; SETTINGS_COPY_LEN]).read_unaligned();
         anyhow::ensure!(blake3::hash(&stock_copy).to_hex().as_str() == STOCK_SETTINGS_COPY, "unexpected settings copy");
-        let code = settings_cave_bytes(base, output, legacy, crate::hud_virtual::stage_address())?;
+        let code = settings_cave_bytes(base, output, legacy, crate::runtime::hud_virtual::stage_address())?;
         let jump = settings_copy_bytes()?;
         anyhow::ensure!((cave as *const [u8; SETTINGS_CAVE_LEN]).read_unaligned() == [0xcc; SETTINGS_CAVE_LEN], "unexpected settings padding");
         let mut new_mode = stock_mode;
@@ -377,7 +377,7 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         larp_loader::patch(copy, &stock_copy, &jump)?;
         larp_loader::patch(mode, &stock_mode, &new_mode)?;
         larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
-        if let Some(address) = crate::hud_virtual::pool_address() {
+        if let Some(address) = crate::runtime::hud_virtual::pool_address() {
             // A live resize may temporarily need the previous layout's pool.
             // The title's assert assumes the pool is within 2 MiB of the
             // exact current allocation, which is not true if it has grown.
@@ -1210,12 +1210,12 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
         // A texture the card writes: the console's reader read its memory
         // in place, through a layout of the texture's. Here the item reads
         // a block of the layer's holding the item's level, rows in order at
-        // the item's pitch (`crate::copyback::item_block`), through the
+        // the item's pitch (`crate::runtime::copyback::item_block`), through the
         // layout of the item's description (its level the first) in the
         // plain layout: swizzle mode (byte 8) 0 and flags byte 0xC without
         // 0x10, which would force a tiled mode (`tex_desc_to_d3d_desc`).
         let resource = texture.add(0x20).cast::<usize>().read_unaligned();
-        if crate::copyback::card_written(resource) {
+        if crate::runtime::copyback::card_written(resource) {
             let mut block = [0u64; 4];
             let b = block.as_mut_ptr().cast::<u8>();
             std::ptr::copy_nonoverlapping(item.add(8).cast_const(), b, 14);
@@ -1226,7 +1226,7 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
             b.add(0x1C).write(item.add(0x48).read());
             let layout = getter(b);
             set_getter(item, layout);
-            return crate::copyback::item_block(item as usize, resource, layout);
+            return crate::runtime::copyback::item_block(item as usize, resource, layout);
         }
         // The getter's block: the texture's descriptor (its first 14
         // bytes), the memory flags' low two bits, the item's mip (eight
@@ -1456,7 +1456,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
-    crate::hud_virtual::frame_begins();
+    crate::runtime::hud_virtual::frame_begins();
     original(token)
 }
 
@@ -1883,13 +1883,13 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
                     f.rva
                 );
                 if i == 2 {
-                    crate::pieces::wcheap_hooked(false);
+                    crate::runtime::pieces::wcheap_hooked(false);
                 }
                 return;
             }
         }
     }
-    crate::pieces::wcheap_hooked(true);
+    crate::runtime::pieces::wcheap_hooked(true);
     // The rings whose members are taken: without a hook its rings'
     // members are mirrored ring members, as every other ring's.
     let hooks = [
@@ -2113,7 +2113,7 @@ pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -
 /// callback of the reset after it.
 extern "system" fn reset_sizes() {
     larp_hle::dlss::resetting();
-    crate::hud_virtual::resetting();
+    crate::runtime::hud_virtual::resetting();
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
     let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
