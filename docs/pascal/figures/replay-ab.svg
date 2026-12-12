@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="210" viewBox="0 0 760 210" role="img" aria-labelledby="title description">
+  <title id="title">GTX 1070 Ti: saved-frame replay A/B</title>
+  <desc id="description">Mean GPU graphics work, four samples per variant: 89.23 milliseconds reference; 81.79 milliseconds experimental index-only path. Not gameplay frame time.</desc>
+  <rect x="0" y="0" width="760" height="210" fill="#f2f5f8" rx="8"/>
+  <g font-family="system-ui, sans-serif" fill="#152432">
+    <text x="20" y="31" font-size="18" font-weight="700">GTX 1070 Ti 8 GB · Saved-frame replay A/B</text>
+    <text x="20" y="57" font-size="13">Mean GPU graphics work, four samples per variant. Lower is better.</text>
+    <text x="20" y="92" font-size="13">Reference</text>
+    <text x="20" y="132" font-size="13">Index-only path</text>
+    <line x1="144" y1="155" x2="684" y2="155" stroke="#718195"/>
+    <path d="M144 155v5 M252 155v5 M360 155v5 M468 155v5 M576 155v5 M684 155v5" stroke="#718195"/>
+    <rect x="144" y="74" width="481.842" height="24" fill="#556a84" rx="3"/>
+    <rect x="144" y="114" width="441.666" height="24" fill="#00766b" rx="3"/>
+    <text x="634" y="92" font-size="13" font-weight="700">89.23 ms</text>
+    <text x="594" y="132" font-size="13" font-weight="700">81.79 ms</text>
+    <g text-anchor="middle" font-size="12">
+      <text x="144" y="178">0</text><text x="252" y="178">20</text><text x="360" y="178">40</text>
+      <text x="468" y="178">60</text><text x="576" y="178">80</text><text x="684" y="178">100 ms</text>
+    </g>
+    <text x="20" y="199" font-size="12">Offline result. Other submissions also varied; the full difference cannot be assigned to the shader.</text>
+  </g>
+</svg>

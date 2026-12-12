@@ -1,0 +1,31 @@
+import unittest
+
+from model_argument_windows import Call, budget_example, scenarios, simulate
+
+
+class ArgumentWindowsTest(unittest.TestCase):
+    def test_disabled_prefetch_is_one_dispatch_per_call(self):
+        for calls in scenarios().values():
+            work = simulate(calls, 1)
+            self.assertEqual((work.dispatches, work.prepared, work.unused), (len(calls), len(calls), 0))
+
+    def test_aligned_jump_accounts_for_skipped_slots(self):
+        calls = [Call(0, address) for address in [0, 16, 32, 64]]
+        work = simulate(calls, 4)
+        self.assertEqual((work.singles, work.windows, work.reused, work.unused), (2, 1, 1, 2))
+
+    def test_epoch_invalidates_queued_records(self):
+        calls = [Call(0, i * 16, i // 3) for i in range(4)]
+        self.assertEqual(simulate(calls, 4).reused, 0)
+        self.assertEqual(simulate(calls, 4).unused, 3)
+
+    def test_five_alternating_streams_exceed_four_entry_cache(self):
+        self.assertEqual(simulate(scenarios()["five-streams"], 16).dispatches, 256)
+
+
+    def test_unused_prefetch_can_reserve_budget(self):
+        self.assertEqual(budget_example(), (1 << 27, [1, 1], [1, 2, 0]))
+
+
+if __name__ == "__main__":
+    unittest.main()
