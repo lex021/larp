@@ -1,0 +1,173 @@
+# Variable	Performance note
+LARP_ADS_SENS	Input preference; no direct rendering throughput change expected.
+LARP_AGILITY	Settings/path or compatibility choice; timing can change indirectly through runtime, cache or mods.
+LARP_ALIAS_SHARE	Shares VRAM for render targets. Upstream notes about 1–1.5 GiB saved on some 8–10 GiB cards; check alias artifacts.
+LARP_ALLOW_NO_RT	Compatibility override, not a tuning preset. Rendering may be incomplete with no host RT.
+LARP_AMD_GLASS_PREPASS	Translation/compatibility change; may affect compiled GPU work and image correctness. No blanket Pascal result.
+LARP_ASYNC_COMPUTE	Experimental GPU overlap; can improve, regress or destabilize a scene. Compare same-route A/B.
+LARP_AUDIO_LOCK	May avoid audio deadline misses under paging pressure, at the cost of locked RAM.
+LARP_BYTE_VIEWS	Translation/compatibility change; may affect compiled GPU work and image correctness. No blanket Pascal result.
+LARP_CACHE_DIR	Settings/path or compatibility choice; timing can change indirectly through runtime, cache or mods.
+LARP_CAPTURE_WORLD	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_CARD_TIMES	Adds GPU timestamps and per-category logging. Reported GPU timings are for attribution, not an uninstrumented FPS run.
+LARP_CATALOG_MMAP	Changes compilation, warm-start time, cache reuse, worker contention or RAM; compare cold and warm runs separately.
+LARP_CONTROLS	Input preference; no direct rendering throughput change expected.
+LARP_CONTROLS_INI	Input preference; no direct rendering throughput change expected.
+LARP_COPY_MEMO	CPU work or contention depends on workload; no portable percentage.
+LARP_CVV	Uses CPU-visible VRAM where supported. Changes upload path and VRAM use; not a universal Pascal setting.
+LARP_D3D12_DEBUG	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_D3D12_DRED	Enables failure diagnostics. Adds CPU bookkeeping; use a separate run if measuring peak performance.
+LARP_DARK_TITLE	Appearance adjustment; no isolated performance result.
+LARP_DATA_DIR	Settings/path or compatibility choice; timing can change indirectly through runtime, cache or mods.
+LARP_DESCRIPTOR_STRIPES	More stripe locks can reduce CPU contention between different slots, at higher per-heap memory cost.
+LARP_DISPLAY_MODE	Output mode can affect composition, latency or VRAM; not a universal FPS gain.
+LARP_DITTOSR_PATH	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_DLSS_LOG	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_DLSS_PATH	Selects an optional backend DLL version/path. Any timing difference is backend-dependent.
+LARP_DLSS_PRESET	Changes upscaling/quality cost and can change internal resolution or GPU bandwidth; rerun visual A/B.
+LARP_DOF	Changes the visible scene or game behavior; not a comparable FPS optimization by itself.
+LARP_DRIVER_CACHE_OPEN	Changes compilation, warm-start time, cache reuse, worker contention or RAM; compare cold and warm runs separately.
+LARP_DRIVER_CACHE_TRIM	Changes compilation, warm-start time, cache reuse, worker contention or RAM; compare cold and warm runs separately.
+LARP_DSP_REVERB	Off saves CPU convolution work but changes audio.
+LARP_DSTORAGE_STAGING_MB	Controls streaming throughput versus RAM or CPU contention; check loading and frame-time tails.
+LARP_DSTORAGE_WORKERS	Controls streaming throughput versus RAM or CPU contention; check loading and frame-time tails.
+LARP_DS_HAPTICS	Audio processing or endpoint behavior; measure audio CPU and underruns, not just FPS.
+LARP_DS_LIGHTBAR	Input preference; no direct rendering throughput change expected.
+LARP_DS_TOUCHPAD	Input preference; no direct rendering throughput change expected.
+LARP_DS_TRIGGERS	Input preference; no direct rendering throughput change expected.
+LARP_DS_TRIGGER_RUMBLE	Input preference; no direct rendering throughput change expected.
+LARP_DS_TRIGGER_STRENGTH	Input preference; no direct rendering throughput change expected.
+LARP_DUMP_TARGETS	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_DXC_JOBS	Build-only: more workers can compile shaders faster and use more RAM.
+LARP_DXIL	Offline validation only; affects validation tooling, not gameplay.
+LARP_EXPOSURE	Appearance adjustment; no isolated performance result.
+LARP_FAST_HEAP_TABLES	Skips repeated heap-table lookups on hits. CPU-side savings depend on reuse.
+LARP_FG_BACKEND	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_FG_HUDLESS	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_FG_MIDFRAME	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_FG_PACE_MADE	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_FIRST_PERSON	Changes the visible scene or game behavior; not a comparable FPS optimization by itself.
+LARP_FLIGHT_MOUSE	Input preference; no direct rendering throughput change expected.
+LARP_FRAME_GENERATION	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_FRAME_GENERATOR	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_FRAME_RATE	Changes the title pacing cap and game-clock step, not rendering capacity. Keep fixed in A/B.
+LARP_FSR_AUTO_EXPOSURE	Appearance adjustment; no isolated performance result.
+LARP_FSR_FG_VERSION	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_FSR_PATH	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_FSR_PRE_EXPOSURE	Appearance adjustment; no isolated performance result.
+LARP_GAME_DIR	Settings/path or compatibility choice; timing can change indirectly through runtime, cache or mods.
+LARP_GEOMETRY_CHUNK_MB	Affects memory footprint, GPU residency and/or paging; check peak use, stutter and rendering correctness.
+LARP_GPU_TIMING	Disables late submission and serializes waits; can substantially slow or change GPU scheduling.
+LARP_GUARD_HOT	Trades protection faults for re-copying CPU-written pages. Wine behavior differs.
+LARP_HAPTICS_GAIN_DB	Audio processing or endpoint behavior; measure audio CPU and underruns, not just FPS.
+LARP_HAPTICS_LOG	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_HDR	Output mode can affect composition, latency or VRAM; not a universal FPS gain.
+LARP_HDR_MAX_NITS	Appearance adjustment; no isolated performance result.
+LARP_HDR_PAPER_WHITE	Appearance adjustment; no isolated performance result.
+LARP_HEAP_COALESCE	Can reduce staging calls by combining small heap writes. CPU/upload workload; no portable percentage.
+LARP_HELIXSR_DLSS_PATH	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_HELIXSR_FSR4_PATH	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_HOST_FLOAT	Translation/compatibility change; may affect compiled GPU work and image correctness. No blanket Pascal result.
+LARP_HOST_NAME	Settings/path or compatibility choice; timing can change indirectly through runtime, cache or mods.
+LARP_HOST_NVIDIA	Offline translation only; may change emitted DXIL, not live device selection.
+LARP_HOST_RAM_FLOOR_MB	Affects memory footprint, GPU residency and/or paging; check peak use, stutter and rendering correctness.
+LARP_HUD_PLACEMENT	Appearance adjustment; no isolated performance result.
+LARP_HUD_SCALE	Appearance adjustment; no isolated performance result.
+LARP_INPUT_SCRIPT	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_KEEP_DRAWN_PIPELINES	Can reduce demand recompilation and hitches by retaining drawn PSOs, at a RAM cost.
+LARP_KEEP_GRAPHICS_PIPELINES	Retains graphics PSOs and uses more RAM to avoid later recompilation.
+LARP_KEEP_WORLD_LOAD	Changes compilation, warm-start time, cache reuse, worker contention or RAM; compare cold and warm runs separately.
+LARP_KEPT_MIPS_MB	Affects memory footprint, GPU residency and/or paging; check peak use, stutter and rendering correctness.
+LARP_KEYBOARD_DRIVING	Input preference; no direct rendering throughput change expected.
+LARP_LANGUAGE	Input preference; no direct rendering throughput change expected.
+LARP_LEAVE_OUT	Changes the visible scene or game behavior; not a comparable FPS optimization by itself.
+LARP_LMB_MELEE	Input preference; no direct rendering throughput change expected.
+LARP_LOG	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_LOOP_REPORT	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_MAP_MOUSE	Input preference; no direct rendering throughput change expected.
+LARP_MEMORY_ORPHANS	Affects memory footprint, GPU residency and/or paging; check peak use, stutter and rendering correctness.
+LARP_MESH_AB	Runs and compares both paths on selected draws, with extra copies and timing. Not a normal FPS measurement.
+LARP_MESH_CORNER	Can reduce conversion dispatches on eligible paths; depends on the proxy and command sequence. No universal FPS prediction.
+LARP_MESH_EDGE_FLAGS	Translation/compatibility change; may affect compiled GPU work and image correctness. No blanket Pascal result.
+LARP_MESH_SPLIT	Trades geometry export bandwidth for vertex recomputation. Compare compute + draw and image before enabling broadly.
+LARP_MFG_UNLOCKER	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_MFG_UNLOCKER_DLL	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_MOUSE_CAMERA	Input preference; no direct rendering throughput change expected.
+LARP_MOUSE_INVERT_Y	Input preference; no direct rendering throughput change expected.
+LARP_MOUSE_SENS	Input preference; no direct rendering throughput change expected.
+LARP_NAME_OBJECTS	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_NO_ADVISOR	Startup warning only; no direct frame-time change.
+LARP_NO_MODS	Settings/path or compatibility choice; timing can change indirectly through runtime, cache or mods.
+LARP_NO_TEARING	Output mode can affect composition, latency or VRAM; not a universal FPS gain.
+LARP_NVIDIA_SHADOW_REPLACE	Translation/compatibility change; may affect compiled GPU work and image correctness. No blanket Pascal result.
+LARP_OPT_COPY_BATCH	Can reduce copy-list submissions and redundant ranges. Check ordering, CPU recording and GPU timeline.
+LARP_OPT_FENCE_WAIT	Cuts CPU busy spinning by waiting on address after a short spin. Changes latency and CPU contention, not shader cost.
+LARP_OPT_LIST_REUSE	Avoids redundant command-list reset work and lock acquisitions. CPU-side only.
+LARP_OPT_RELEASE_HELD	Reduces contention on release of held transient objects. A busy release worker can still affect CPU timing.
+LARP_OPT_VIEW_MIRROR	Avoids repeated view writes and write-combined memory flushes. CPU-side savings depend on descriptor traffic.
+LARP_OWNERLESS_VIEWS	Caps descriptor growth and its RAM cost, trading retention for possible stale-view drops.
+LARP_PACK_COPIES	Affects memory footprint, GPU residency and/or paging; check peak use, stutter and rendering correctness.
+LARP_PAD_EFFECTS_LOG	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_PATCH_INSERTQ	CPU work or contention depends on workload; no portable percentage.
+LARP_PATCH_WAITS	Changes latency/queue depth or synchronization; measure intervals and latency independently of FPS.
+LARP_PERF_OVERLAY	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_PIPELINE_BLOBS	Disabling disk blobs forces recompilation across runs; can increase warm-start time and compilation hitches.
+LARP_PIPELINE_BLOBS_MEMORY_MB	Changes compilation, warm-start time, cache reuse, worker contention or RAM; compare cold and warm runs separately.
+LARP_PIPELINE_CACHE_DIR	Settings/path or compatibility choice; timing can change indirectly through runtime, cache or mods.
+LARP_PIPELINE_COMMIT_GUARD	Changes compilation, warm-start time, cache reuse, worker contention or RAM; compare cold and warm runs separately.
+LARP_PIPELINE_HOLD	A drawn-only warm-up can shorten the menu hold, shifting some compilation costs to the first matching draws.
+LARP_PIPELINE_HOLD_PRIORITY	Changes compilation, warm-start time, cache reuse, worker contention or RAM; compare cold and warm runs separately.
+LARP_PIPELINE_WAIT_MS	Adds a bounded per-frame wait for pipelines. Can trade immediate stalls for seeing fewer skipped or unready draws.
+LARP_PIX	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_PIX_DIR	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_PIX_MARKERS	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_PRELOAD	Changes compilation, warm-start time, cache reuse, worker contention or RAM; compare cold and warm runs separately.
+LARP_PRELOAD_THREADS	More workers can shorten cold compilation but raise CPU contention and RAM in play.
+LARP_PRELOAD_THREADS_MENU	Changes load-time pipeline throughput and peak CPU/RAM while held at the menu; separate from gameplay worker count.
+LARP_PROMPTS	Input preference; no direct rendering throughput change expected.
+LARP_PS_KEEP_WATERFALL	Translation/compatibility change; may affect compiled GPU work and image correctness. No blanket Pascal result.
+LARP_QUAD_PREWARM	Trades extra startup compile time and RAM for fewer cold quad-variant stalls in play.
+LARP_QUAD_VARIANT_WAIT	Can block a draw waiting for shader compilation; better correctness timing may cost frame-time spikes.
+LARP_REFLEX	Changes latency/queue depth or synchronization; measure intervals and latency independently of FPS.
+LARP_REFLEX_SLEEP	Changes latency/queue depth or synchronization; measure intervals and latency independently of FPS.
+LARP_RESIDENCY_ALIAS_POOL	On eligible low-budget cards, protects the shared target heap from eviction; changes stutter under VRAM pressure.
+LARP_RESIDENCY_PRIORITY	Affects memory footprint, GPU residency and/or paging; check peak use, stutter and rendering correctness.
+LARP_RESOLUTION	GPU work and memory depend on resolution; keep output and internal sizes fixed in A/B.
+LARP_RT_WHOLE	Changes sparse resources to whole allocations, which may increase committed memory for capture compatibility.
+LARP_SDL_PATH	Input preference; no direct rendering throughput change expected.
+LARP_SESSION_WATCH	Periodic lightweight reporting. Keep settings identical between A and B.
+LARP_SHADER_LOOP_LIMIT	Translation/compatibility change; may affect compiled GPU work and image correctness. No blanket Pascal result.
+LARP_SHADER_OPT	Translation/compatibility change; may affect compiled GPU work and image correctness. No blanket Pascal result.
+LARP_SHADER_REPLACE	Translation/compatibility change; may affect compiled GPU work and image correctness. No blanket Pascal result.
+LARP_SHARPENING	Changes upscaling/quality cost and can change internal resolution or GPU bandwidth; rerun visual A/B.
+LARP_SKIP_BINK	Skips media work, so it can shorten startup/menu time but is not a gameplay FPS change.
+LARP_SKIP_INTRO	Skips media work, so it can shorten startup/menu time but is not a gameplay FPS change.
+LARP_SKIP_SHADOW_MESH	Changes the visible scene or game behavior; not a comparable FPS optimization by itself.
+LARP_SLFG_NO_CAMERA	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_SL_BUFFERS	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_SMALL_BUFFERS_PLACED	Affects memory footprint, GPU residency and/or paging; check peak use, stutter and rendering correctness.
+LARP_STACKS_AT_KILL	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_STALL_S	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_STICK_DRAG_RANGE	Input preference; no direct rendering throughput change expected.
+LARP_STREAMLINE_DIR	Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames.
+LARP_STREAMLINE_LOG	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_STREAMLINE_VERIFY	Adds tracing, checks or readbacks; keep off for normal performance runs unless required to diagnose.
+LARP_STRETCH	Output mode can affect composition, latency or VRAM; not a universal FPS gain.
+LARP_TEXTURE_AT_CACHE	CPU work or contention depends on workload; no portable percentage.
+LARP_TEXTURE_DETAIL	Coarser texture mips can reduce VRAM pressure and streaming work at a visible detail cost.
+LARP_TITLE_MEMORY	Affects memory footprint, GPU residency and/or paging; check peak use, stutter and rendering correctness.
+LARP_TITLE_WATCHDOG	Changes how hangs/stalls are reported, not their execution cost.
+LARP_TRAINER	Settings/path or compatibility choice; timing can change indirectly through runtime, cache or mods.
+LARP_UPSCALER	Changes the upscale implementation and its GPU cost, and may change internal resolution or visual output.
+LARP_UPSCALER_SCALE	Lower internal resolution can reduce pixel shading and render-target traffic, at a quality cost; not all passes follow it.
+LARP_VEHICLE_AUTO_CENTER	Input preference; no direct rendering throughput change expected.
+LARP_WAIT_SPIN_US	Changes latency/queue depth or synchronization; measure intervals and latency independently of FPS.
+LARP_WALK_KEY	Input preference; no direct rendering throughput change expected.
+LARP_WALK_SCALE	Input preference; no direct rendering throughput change expected.
+LARP_WARM_MANIFEST	Changes compilation, warm-start time, cache reuse, worker contention or RAM; compare cold and warm runs separately.
+LARP_WEATHER_FIX	Changes the visible scene or game behavior; not a comparable FPS optimization by itself.
+LARP_WHEEL_RADIAL_PANELS	Input preference; no direct rendering throughput change expected.
+LARP_WHEEL_SCROLL_INVERT	Input preference; no direct rendering throughput change expected.
+LARP_WINE_NO_SPARSE	Affects memory footprint, GPU residency and/or paging; check peak use, stutter and rendering correctness.
+LARP_WORKER_STACK_MB	Changes compilation, warm-start time, cache reuse, worker contention or RAM; compare cold and warm runs separately.
+LARP_XMA_PRIORITY	Audio processing or endpoint behavior; measure audio CPU and underruns, not just FPS.
